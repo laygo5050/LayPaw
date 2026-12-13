@@ -150,10 +150,10 @@ def run_matte_clips(
             ],
             "/tmp/laypaw_matte.log",
             "MATTE_OK",
-            timeout_s=600,
+            timeout_s=900,
         )
         print("[matte] Matting finished; downloading clips_matted.zip ...", flush=True)
-        _run(["colab", "download", "-s", session, "/tmp/clips_matted.zip", str(out_zip)], timeout=120)
+        _run(["colab", "download", "-s", session, "/tmp/clips_matted.zip", str(out_zip)], timeout=240)
         _run(["colab", "download", "-s", session, "/tmp/matte_meta.json", str(meta_out)], timeout=30)
     finally:
         try:

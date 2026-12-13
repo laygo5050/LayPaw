@@ -26,6 +26,7 @@ pub struct Life {
     gaze_tx: f32,
     gaze_ty: f32,
     rng: u64,
+    force_next_walk: bool,
 }
 
 impl Life {
@@ -41,7 +42,15 @@ impl Life {
             gaze_tx: 0.0,
             gaze_ty: 0.0,
             rng: (seed as u64).max(1) ^ 0x9E37_79B9_7F4A_7C15,
+            force_next_walk: false,
         }
+    }
+
+    pub fn force_walk_soon(&mut self) {
+        self.mood = Mood::Sit;
+        self.age = 0.0;
+        self.duration = 0.25;
+        self.force_next_walk = true;
     }
 
     fn rand01(&mut self) -> f32 {
@@ -88,7 +97,12 @@ impl Life {
             return;
         }
 
-        let r = self.rand01();
+        let r = if self.force_next_walk {
+            self.force_next_walk = false;
+            0.0
+        } else {
+            self.rand01()
+        };
         if r < 0.38 {
             let prefer_left = self.rand01() < 0.55;
             let bodies = 1.0 + self.rand01() * 1.35;

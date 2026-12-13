@@ -170,49 +170,59 @@ def run_batch_matte(input_zip: Path, out_zip: Path, meta_path: Path, out_size: i
 
     t_infer = time.time() - t_infer0
 
-    # Shared union bounding box across all clips and frames so hub pose aligns pixel-exact
+    # Group bounding boxes: seated hub clips share one tight union box; walk clips share their own box
     assert orig_size is not None
     w0, h0 = orig_size
-    gx0, gy0, gx1, gy1 = w0, h0, 0, 0
-    for entries in all_clips.values():
-        for _, alpha in entries:
-            ys, xs = np.where(alpha >= 28)
-            if ys.size == 0:
-                continue
-            gx0 = min(gx0, int(xs.min()))
-            gx1 = max(gx1, int(xs.max()))
-            gy0 = min(gy0, int(ys.min()))
-            gy1 = max(gy1, int(ys.max()))
 
-    if gx1 <= gx0 or gy1 <= gy0:
-        raise RuntimeError("Empty foreground bounding box across all frames")
+    def _compute_group_layout(group_names: list[str]) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+        gx0, gy0, gx1, gy1 = w0, h0, 0, 0
+        for cname in group_names:
+            for _, alpha in all_clips[cname]:
+                ys, xs = np.where(alpha >= 28)
+                if ys.size == 0:
+                    continue
+                gx0 = min(gx0, int(xs.min()))
+                gx1 = max(gx1, int(xs.max()))
+                gy0 = min(gy0, int(ys.min()))
+                gy1 = max(gy1, int(ys.max()))
+        if gx1 <= gx0 or gy1 <= gy0:
+            raise RuntimeError(f"Empty foreground bounding box for group {group_names}")
+        bw = gx1 - gx0 + 1
+        bh = gy1 - gy0 + 1
+        pad_x = max(16, int(bw * 0.08))
+        pad_top = max(16, int(bh * 0.08))
+        pad_bot = max(12, int(bh * 0.04))
+        cx0 = max(0, gx0 - pad_x)
+        cx1 = min(w0, gx1 + 1 + pad_x)
+        cy0 = max(0, gy0 - pad_top)
+        cy1 = min(h0, gy1 + 1 + pad_bot)
+        crop_w = cx1 - cx0
+        crop_h = cy1 - cy0
+        usable = out_size - 24
+        scale = min(usable / float(crop_w), usable / float(crop_h))
+        dst_w = max(2, int(round(crop_w * scale)))
+        dst_h = max(2, int(round(crop_h * scale)))
+        paste_x = (out_size - dst_w) // 2
+        paste_y = (out_size - 12) - dst_h
+        return (cx0, cy0, cx1, cy1), (paste_x, paste_y, dst_w, dst_h)
 
-    bw = gx1 - gx0 + 1
-    bh = gy1 - gy0 + 1
-    pad_x = max(12, int(bw * 0.06))
-    pad_top = max(12, int(bh * 0.06))
-    pad_bot = max(8, int(bh * 0.03))
-    cx0 = max(0, gx0 - pad_x)
-    cx1 = min(w0, gx1 + 1 + pad_x)
-    cy0 = max(0, gy0 - pad_top)
-    cy1 = min(h0, gy1 + 1 + pad_bot)
-
-    crop_w = cx1 - cx0
-    crop_h = cy1 - cy0
-    usable = out_size - 16
-    scale = min(usable / float(crop_w), usable / float(crop_h))
-    dst_w = max(2, int(round(crop_w * scale)))
-    dst_h = max(2, int(round(crop_h * scale)))
-    paste_x = (out_size - dst_w) // 2
-    paste_y = (out_size - 8) - dst_h  # ground paws near bottom
-
-    print(
-        f"[matte_worker] Union crop=({cx0},{cy0})-({cx1},{cy1}) {crop_w}x{crop_h} -> {dst_w}x{dst_h} on {out_size}x{out_size}",
-        flush=True,
-    )
+    walk_names = [c for c in all_clips if "walk" in c]
+    sit_names = [c for c in all_clips if "walk" not in c]
+    layouts: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = {}
+    group_meta: dict[str, dict] = {}
+    for gname, names in (("sit", sit_names), ("walk", walk_names)):
+        if not names:
+            continue
+        crop_box, paste_rect = _compute_group_layout(names)
+        for cname in names:
+            layouts[cname] = (crop_box, paste_rect)
+        group_meta[gname] = {"crop": list(crop_box), "paste": list(paste_rect), "clips": names}
+        print(f"[matte_worker] Group '{gname}' crop={crop_box} -> paste={paste_rect}", flush=True)
 
     sample_bg = _estimate_corner_bg(np.asarray(Image.open(next(iter(all_clips.values()))[0][0]).convert("RGB")))
+    max_border_alpha = 0
     for cname, entries in all_clips.items():
+        (cx0, cy0, cx1, cy1), (paste_x, paste_y, dst_w, dst_h) = layouts[cname]
         c_out = work_out / cname
         c_out.mkdir(parents=True, exist_ok=True)
         for idx, (src_path, alpha) in enumerate(entries):
@@ -221,6 +231,10 @@ def run_batch_matte(input_zip: Path, out_zip: Path, meta_path: Path, out_size: i
             cropped = rgba_full.crop((cx0, cy0, cx1, cy1)).resize((dst_w, dst_h), Image.Resampling.LANCZOS)
             canvas = Image.new("RGBA", (out_size, out_size), (0, 0, 0, 0))
             canvas.paste(cropped, (paste_x, paste_y))
+            arr_out = np.asarray(canvas)
+            border_max = int(max(arr_out[0, :, 3].max(), arr_out[-1, :, 3].max(), arr_out[:, 0, 3].max(), arr_out[:, -1, 3].max()))
+            if border_max > max_border_alpha:
+                max_border_alpha = border_max
             canvas.save(c_out / f"f_{idx:03d}.png", optimize=True)
 
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_STORED) as zf:
@@ -234,8 +248,8 @@ def run_batch_matte(input_zip: Path, out_zip: Path, meta_path: Path, out_size: i
         "peak_vram_mb": peak_vram_mb,
         "total_frames": total_frames,
         "out_size": out_size,
-        "union_crop": [cx0, cy0, cx1, cy1],
-        "paste_rect": [paste_x, paste_y, dst_w, dst_h],
+        "groups": group_meta,
+        "max_border_alpha": max_border_alpha,
         "load_s": round(t_load, 2),
         "infer_s": round(t_infer, 2),
         "total_s": round(time.time() - t0, 2),

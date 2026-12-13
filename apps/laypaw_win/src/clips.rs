@@ -1,16 +1,49 @@
-//! Matted animated clip bank & seamless hub-loop state machine for photo-to-video pets.
+//! Streaming matted clip bank, crossfade blender, and autonomous roaming state machine.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::asset::{extract_json_field, parse_f32, ImageLayer};
+use crate::config::WorkRect;
 use crate::motion::{blit_sprite_bgra, decode_png_rgba};
 use crate::physics::{PetSim, PetState};
 use crate::renderer::{draw_particle, PetRenderer};
+use crate::travel::Trip;
+
+const FADE_SECS: f32 = 0.22;
+
+#[derive(Clone, Debug)]
+pub enum ClipFrames {
+    Files(Vec<PathBuf>),
+    #[cfg(test)]
+    Bytes(Vec<Vec<u8>>),
+}
+
+impl ClipFrames {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Files(v) => v.len(),
+            #[cfg(test)]
+            Self::Bytes(v) => v.len(),
+        }
+    }
+
+    pub fn decode_frame(&self, idx: usize) -> Result<ImageLayer, String> {
+        match self {
+            Self::Files(v) => {
+                let bytes = fs::read(&v[idx])
+                    .map_err(|e| format!("Failed reading {}: {e}", v[idx].display()))?;
+                decode_png_rgba(&bytes)
+            }
+            #[cfg(test)]
+            Self::Bytes(v) => decode_png_rgba(&v[idx]),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ClipSeq {
-    pub frames: Vec<Vec<u8>>,
+    pub frames: ClipFrames,
 }
 
 #[derive(Clone, Debug)]
@@ -18,6 +51,8 @@ pub struct ClipBank {
     pub fps: f32,
     pub idle: ClipSeq,
     pub actions: Vec<ClipSeq>,
+    pub nap: Option<ClipSeq>,
+    pub walk: Option<ClipSeq>,
     pub pet: Option<ClipSeq>,
 }
 
@@ -25,16 +60,24 @@ pub struct ClipBank {
 pub enum ClipKind {
     Idle,
     Action(usize),
+    Nap,
+    Walk,
     Pet,
 }
 
 pub struct ClipPlayer {
     pub kind: ClipKind,
     pub elapsed: f32,
+    pub facing_left: bool,
     idle_loops_remaining: u32,
     seed: u32,
     was_petted: bool,
+    bag: Vec<ClipKind>,
+    trip: Option<Trip>,
     cache: Option<(ClipKind, usize, ImageLayer)>,
+    fade_from: Option<ImageLayer>,
+    fade_age: f32,
+    scratch: Vec<u8>,
 }
 
 fn lcg_next(seed: &mut u32) -> u32 {
@@ -77,7 +120,7 @@ fn load_clip_seq(clips_root: &Path, name: &str) -> Result<ClipSeq, String> {
     if !dir.is_dir() {
         return Err(format!("Clip folder missing: {}", dir.display()));
     }
-    let mut paths: Vec<_> = fs::read_dir(&dir)
+    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
         .map_err(|e| format!("Failed reading {}: {e}", dir.display()))?
         .flatten()
         .map(|e| e.path())
@@ -93,12 +136,9 @@ fn load_clip_seq(clips_root: &Path, name: &str) -> Result<ClipSeq, String> {
     if paths.is_empty() {
         return Err(format!("No PNG frames found in {}", dir.display()));
     }
-    let mut frames = Vec::with_capacity(paths.len());
-    for p in paths {
-        let bytes = fs::read(&p).map_err(|e| format!("Failed reading {}: {e}", p.display()))?;
-        frames.push(bytes);
-    }
-    Ok(ClipSeq { frames })
+    Ok(ClipSeq {
+        frames: ClipFrames::Files(paths),
+    })
 }
 
 impl ClipBank {
@@ -110,14 +150,19 @@ impl ClipBank {
         let raw = fs::read_to_string(&manifest_path)
             .map_err(|e| format!("Failed reading {}: {e}", manifest_path.display()))?;
         let clips_root = pet_dir.join("clips");
-        let fps = parse_f32(&raw, "fps", 12.0).clamp(1.0, 60.0);
+        let fps = parse_f32(&raw, "fps", 10.0).clamp(1.0, 60.0);
         let idle_name = extract_json_field(&raw, "idle")
             .ok_or_else(|| "clips.json missing 'idle' clip name".to_string())?;
         let idle = load_clip_seq(&clips_root, idle_name)?;
-        let pet = match extract_json_field(&raw, "pet") {
-            Some(p_name) if !p_name.is_empty() => Some(load_clip_seq(&clips_root, p_name)?),
-            _ => None,
+        let opt_seq = |field: &str| -> Result<Option<ClipSeq>, String> {
+            match extract_json_field(&raw, field) {
+                Some(name) if !name.is_empty() => Ok(Some(load_clip_seq(&clips_root, name)?)),
+                _ => Ok(None),
+            }
         };
+        let nap = opt_seq("nap")?;
+        let walk = opt_seq("walk")?;
+        let pet = opt_seq("pet")?;
         let mut actions = Vec::new();
         for act_name in extract_json_string_array(&raw, "actions") {
             actions.push(load_clip_seq(&clips_root, &act_name)?);
@@ -126,6 +171,8 @@ impl ClipBank {
             fps,
             idle,
             actions,
+            nap,
+            walk,
             pet,
         }))
     }
@@ -136,78 +183,181 @@ impl ClipPlayer {
         Self {
             kind: ClipKind::Idle,
             elapsed: 0.0,
+            facing_left: false,
             idle_loops_remaining: 1,
             seed: seed | 1,
             was_petted: false,
+            bag: Vec::new(),
+            trip: None,
             cache: None,
+            fade_from: None,
+            fade_age: FADE_SECS,
+            scratch: Vec::new(),
         }
     }
 
     pub fn reset(&mut self) {
         self.kind = ClipKind::Idle;
         self.elapsed = 0.0;
+        self.facing_left = false;
         self.idle_loops_remaining = 1;
         self.was_petted = false;
+        self.bag.clear();
+        self.trip = None;
         self.cache = None;
+        self.fade_from = None;
+        self.fade_age = FADE_SECS;
     }
 
-    pub fn step(&mut self, bank: &ClipBank, dt: f32, autonomous: bool, sim: &PetSim) {
+    fn transition_to(&mut self, next: ClipKind, bank: &ClipBank) {
+        if self.kind == next {
+            return;
+        }
+        if let Ok(prev) = self.ensure_cached(bank) {
+            self.fade_from = Some(prev);
+            self.fade_age = 0.0;
+        }
+        self.kind = next;
+        self.elapsed = 0.0;
+        if next != ClipKind::Walk {
+            self.facing_left = false;
+            self.trip = None;
+        }
+    }
+
+    fn next_autonomous_behavior(&mut self, bank: &ClipBank) -> ClipKind {
+        if self.bag.is_empty() {
+            for i in 0..bank.actions.len() {
+                self.bag.push(ClipKind::Action(i));
+            }
+            if bank.nap.is_some() {
+                self.bag.push(ClipKind::Nap);
+            }
+            if bank.walk.is_some() {
+                self.bag.push(ClipKind::Walk);
+                self.bag.push(ClipKind::Walk);
+            }
+            // Fisher-Yates shuffle with deterministic LCG
+            let len = self.bag.len();
+            for i in (1..len).rev() {
+                let j = (lcg_next(&mut self.seed) as usize) % (i + 1);
+                self.bag.swap(i, j);
+            }
+        }
+        self.bag.pop().unwrap_or(ClipKind::Idle)
+    }
+
+    pub fn step(
+        &mut self,
+        bank: &ClipBank,
+        dt: f32,
+        autonomous: bool,
+        mut x: i32,
+        size: i32,
+        area: WorkRect,
+        sim: &PetSim,
+    ) -> i32 {
         let is_petted = sim.state == PetState::Petted || sim.pet_blend > 0.35;
         if is_petted && !self.was_petted && bank.pet.is_some() && self.kind != ClipKind::Pet {
-            self.kind = ClipKind::Pet;
-            self.elapsed = 0.0;
+            self.transition_to(ClipKind::Pet, bank);
         }
         self.was_petted = is_petted;
 
+        if sim.state == PetState::Dragging || sim.state == PetState::Sleep {
+            self.trip = None;
+            if self.kind == ClipKind::Walk {
+                self.transition_to(ClipKind::Idle, bank);
+            }
+        }
+
         let step_dt = dt.clamp(0.0, 0.25);
         self.elapsed += step_dt;
+        if self.fade_from.is_some() {
+            self.fade_age += step_dt;
+            if self.fade_age >= FADE_SECS {
+                self.fade_from = None;
+            }
+        }
+
+        if self.kind == ClipKind::Walk {
+            if !autonomous || sim.state != PetState::Idle {
+                self.transition_to(ClipKind::Idle, bank);
+            } else if let Some(mut trip) = self.trip.take() {
+                let stride = trip.advance(step_dt);
+                x = stride.x;
+                self.facing_left = stride.left;
+                if stride.done {
+                    self.transition_to(ClipKind::Idle, bank);
+                    return x;
+                }
+                self.trip = Some(trip);
+            } else {
+                self.transition_to(ClipKind::Idle, bank);
+            }
+        }
 
         let seq_len = self.sequence_for(bank).frames.len().max(1);
         let dur = (seq_len as f32) / bank.fps;
-
         if self.elapsed < dur {
-            return;
+            return x;
         }
 
         match self.kind {
             ClipKind::Idle => {
                 let completed = (self.elapsed / dur).floor() as u32;
                 self.elapsed %= dur;
-                if autonomous && !bank.actions.is_empty() && sim.state == PetState::Idle {
+                if autonomous && sim.state == PetState::Idle {
                     if self.idle_loops_remaining <= completed {
-                        let pick = (lcg_next(&mut self.seed) as usize) % bank.actions.len();
-                        self.kind = ClipKind::Action(pick);
-                        self.elapsed = 0.0;
-                        self.idle_loops_remaining = 1 + (lcg_next(&mut self.seed) % 2);
+                        let pick = self.next_autonomous_behavior(bank);
+                        if pick == ClipKind::Walk {
+                            let prefer_left = (lcg_next(&mut self.seed) & 1) == 0;
+                            let bodies = 1.2 + ((lcg_next(&mut self.seed) % 100) as f32) * 0.015;
+                            if let Some(trip) = Trip::plan(x, size, area, prefer_left, bodies, 0.24)
+                            {
+                                self.trip = Some(trip);
+                                self.transition_to(ClipKind::Walk, bank);
+                            } else if !bank.actions.is_empty() {
+                                let idx =
+                                    (lcg_next(&mut self.seed) as usize) % bank.actions.len();
+                                self.transition_to(ClipKind::Action(idx), bank);
+                            }
+                        } else if pick != ClipKind::Idle {
+                            self.transition_to(pick, bank);
+                        }
+                        self.idle_loops_remaining = 1;
                     } else {
                         self.idle_loops_remaining -= completed;
                     }
                 }
             }
-            ClipKind::Action(_) => {
-                self.kind = ClipKind::Idle;
-                self.elapsed = 0.0;
+            ClipKind::Walk => {
+                self.elapsed %= dur;
+            }
+            ClipKind::Action(_) | ClipKind::Nap => {
+                self.transition_to(ClipKind::Idle, bank);
             }
             ClipKind::Pet => {
                 if is_petted {
                     self.elapsed %= dur;
                 } else {
-                    self.kind = ClipKind::Idle;
-                    self.elapsed = 0.0;
+                    self.transition_to(ClipKind::Idle, bank);
                 }
             }
         }
+        x
     }
 
     fn sequence_for<'a>(&self, bank: &'a ClipBank) -> &'a ClipSeq {
         match self.kind {
             ClipKind::Idle => &bank.idle,
             ClipKind::Action(idx) => bank.actions.get(idx).unwrap_or(&bank.idle),
+            ClipKind::Nap => bank.nap.as_ref().unwrap_or(&bank.idle),
+            ClipKind::Walk => bank.walk.as_ref().unwrap_or(&bank.idle),
             ClipKind::Pet => bank.pet.as_ref().unwrap_or(&bank.idle),
         }
     }
 
-    fn current_layer(&mut self, bank: &ClipBank) -> Result<&ImageLayer, String> {
+    fn ensure_cached(&mut self, bank: &ClipBank) -> Result<ImageLayer, String> {
         let seq = self.sequence_for(bank);
         let idx = ((self.elapsed * bank.fps).floor() as usize).min(seq.frames.len() - 1);
         let hit = self
@@ -216,30 +366,96 @@ impl ClipPlayer {
             .map(|(k, i, _)| *k == self.kind && *i == idx)
             .unwrap_or(false);
         if !hit {
-            let decoded = decode_png_rgba(&seq.frames[idx])?;
+            let decoded = seq.frames.decode_frame(idx)?;
             self.cache = Some((self.kind, idx, decoded));
         }
-        Ok(&self.cache.as_ref().unwrap().2)
+        Ok(self.cache.as_ref().unwrap().2.clone())
     }
 
     pub fn render(&mut self, bank: &ClipBank, renderer: &mut PetRenderer, sim: &PetSim) {
         let size = (renderer.buffer.len() as f64 / 4.0).sqrt() as usize;
-        if let Ok(sprite) = self.current_layer(bank) {
-            let stretch = (1.0 + sim.squash * 0.45).clamp(0.88, 1.12);
+        let stretch = (1.0 + sim.squash * 0.40).clamp(0.88, 1.12);
+        let cur = self.ensure_cached(bank);
+        if let Ok(sprite) = cur {
             blit_sprite_bgra(
                 &mut renderer.buffer,
                 size,
-                sprite,
-                false,
+                &sprite,
+                self.facing_left,
                 0.96,
-                0.97,
+                0.965,
                 sim.drag_angle,
                 stretch,
                 0.0,
             );
+            if let Some(prev) = self.fade_from.as_ref() {
+                let w_cur = (self.fade_age / FADE_SECS).clamp(0.0, 1.0);
+                let w_prev = 1.0 - w_cur;
+                if w_prev > 0.02 {
+                    self.scratch.resize(size * size * 4, 0);
+                    blit_sprite_bgra(
+                        &mut self.scratch,
+                        size,
+                        prev,
+                        false,
+                        0.96,
+                        0.965,
+                        sim.drag_angle,
+                        stretch,
+                        0.0,
+                    );
+                    let w1 = (w_cur * 256.0) as u32;
+                    let w0 = 256 - w1;
+                    for (dst, &src) in renderer.buffer.iter_mut().zip(self.scratch.iter()) {
+                        *dst = ((*dst as u32 * w1 + src as u32 * w0 + 128) >> 8) as u8;
+                    }
+                }
+            }
+        }
+        if sim.state != PetState::Dragging {
+            blend_ground_shadow(&mut renderer.buffer, size, 0.94);
         }
         for p in &sim.particles {
             draw_particle(&mut renderer.buffer, size, p);
+        }
+    }
+}
+
+/// Soft ambient elliptical ground contact shadow under the paws (keeps borders alpha=0).
+fn blend_ground_shadow(buf: &mut [u8], size: usize, ground_y_frac: f32) {
+    if size < 16 {
+        return;
+    }
+    let cx = 0.50 * size as f32;
+    let cy = ground_y_frac * size as f32;
+    let rx = 0.27 * size as f32;
+    let ry = 0.026 * size as f32;
+    let y0 = ((cy - ry) as usize).max(1);
+    let y1 = ((cy + ry).ceil() as usize).min(size - 2);
+    let x0 = ((cx - rx) as usize).max(1);
+    let x1 = ((cx + rx).ceil() as usize).min(size - 2);
+    for py in y0..=y1 {
+        let dy = (py as f32 - cy) / ry;
+        for px in x0..=x1 {
+            let dx = (px as f32 - cx) / rx;
+            let r2 = dx * dx + dy * dy;
+            if r2 >= 1.0 {
+                continue;
+            }
+            let falloff = 1.0 - r2;
+            let sa = (falloff * falloff * 44.0) as u32;
+            if sa == 0 {
+                continue;
+            }
+            let idx = (py * size + px) * 4;
+            let dst_a = buf[idx + 3] as u32;
+            let rem = 255 - dst_a;
+            if rem == 0 {
+                continue;
+            }
+            // Add shadow strictly behind foreground premultiplied pixels
+            let add_a = (sa * rem + 127) / 255;
+            buf[idx + 3] = (dst_a + add_a).min(255) as u8;
         }
     }
 }
@@ -265,64 +481,79 @@ mod tests {
     }
 
     fn make_bank() -> ClipBank {
+        let seq = |c| ClipSeq {
+            frames: ClipFrames::Bytes(vec![tiny_png(c); 4]),
+        };
         ClipBank {
             fps: 10.0,
-            idle: ClipSeq {
-                frames: vec![tiny_png([100, 100, 100, 255]); 4],
-            },
-            actions: vec![ClipSeq {
-                frames: vec![tiny_png([200, 150, 150, 255]); 4],
-            }],
-            pet: Some(ClipSeq {
-                frames: vec![tiny_png([220, 180, 120, 255]); 4],
-            }),
+            idle: seq([100, 100, 100, 255]),
+            actions: vec![seq([200, 150, 150, 255])],
+            nap: Some(seq([120, 140, 180, 255])),
+            walk: Some(seq([160, 200, 160, 255])),
+            pet: Some(seq([220, 180, 120, 255])),
         }
     }
 
     #[test]
-    fn extract_array_and_hub_transitions_work() {
+    fn shuffle_bag_roaming_and_pet_crossfade_work() {
         let items = extract_json_string_array(
-            r#"{"fps": 12, "idle": "a", "actions": ["yawn", "look"]}"#,
+            r#"{"fps": 10, "idle": "a", "actions": ["yawn", "groom"]}"#,
             "actions",
         );
-        assert_eq!(items, vec!["yawn", "look"]);
+        assert_eq!(items, vec!["yawn", "groom"]);
 
         let bank = make_bank();
         let mut player = ClipPlayer::new(42);
         let mut sim = PetSim::new();
+        let area = WorkRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let mut x = 900;
+        let mut seen_walk = false;
+        let mut seen_action = false;
+        let mut moved = false;
 
-        // Two 0.22s steps (>= 0.40s for 4 frames @ 10fps) complete 1st idle loop -> triggers action
-        player.step(&bank, 0.22, true, &sim);
-        player.step(&bank, 0.22, true, &sim);
-        assert_eq!(player.kind, ClipKind::Action(0));
-        assert_eq!(player.elapsed, 0.0);
+        for _ in 0..240 {
+            x = player.step(&bank, 0.12, true, x, 320, area, &sim);
+            if player.kind == ClipKind::Walk {
+                seen_walk = true;
+            }
+            if matches!(player.kind, ClipKind::Action(_) | ClipKind::Nap) {
+                seen_action = true;
+            }
+            if x != 900 {
+                moved = true;
+            }
+        }
+        assert!(seen_walk && moved, "expected autonomous walk across desktop");
+        assert!(seen_action, "expected autonomous actions/nap without user input");
 
-        // Action finishes -> returns smoothly to Idle frame 0
-        player.step(&bank, 0.22, true, &sim);
-        player.step(&bank, 0.22, true, &sim);
-        assert_eq!(player.kind, ClipKind::Idle);
-
-        // Petting immediately switches to Pet clip, then returns to Idle once petting ends
+        // Petting immediately crossfades to Pet clip and returns cleanly
         sim.trigger_pet(1.0);
         sim.step(0.05);
-        player.step(&bank, 0.05, true, &sim);
+        player.step(&bank, 0.05, true, x, 320, area, &sim);
         assert_eq!(player.kind, ClipKind::Pet);
 
         sim.state = PetState::Idle;
         sim.pet_blend = 0.0;
-        player.step(&bank, 0.22, true, &sim);
-        player.step(&bank, 0.22, true, &sim);
+        player.step(&bank, 0.22, true, x, 320, area, &sim);
+        player.step(&bank, 0.22, true, x, 320, area, &sim);
         assert_eq!(player.kind, ClipKind::Idle);
     }
 
     #[test]
-    fn renders_premultiplied_clip_frame() {
+    fn renders_premultiplied_clip_frame_with_zero_outer_borders() {
         let bank = make_bank();
         let mut player = ClipPlayer::new(7);
-        let mut renderer = PetRenderer::new(192);
+        let mut renderer = PetRenderer::new(320);
         let sim = PetSim::new();
         player.render(&bank, &mut renderer, &sim);
-        assert!(renderer.alpha_at(96, 96) > 200);
+        assert!(renderer.alpha_at(160, 160) > 200);
+        assert_eq!(renderer.alpha_at(0, 0), 0);
+        assert_eq!(renderer.alpha_at(319, 319), 0);
         assert!(renderer
             .buffer
             .chunks_exact(4)

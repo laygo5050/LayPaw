@@ -214,3 +214,24 @@ LayPaw 是轻量的 Windows 桌面软件。用户要先实现四个离线模块�
 - **建议的下一步**：
   1. 在桌面双击 [LayPaw.exe](../build/laypaw_win/LayPaw.exe) 实机体验蓝白英短（已设为默认宠物，不点它也会自己呼吸眨眼甩尾并时不时歪头打哈欠；鼠标摸头会开心眯眼吐舌头）。
   2. 若认可当前“真猫活体质感”，下一步补做 **「多生活照一致性生成侧面走动 + 趴下蜷睡枢纽帧 → Flow 首尾帧视频 → 自动打包」**，并补全任意用户上传照片一键化流水线。
+
+---
+
+## 2026-12-13 · 无裁切宽画幅 `16:9` 8 动作活体升级与 GitHub 推送
+
+- **实际执行者与决策来源**：Antigravity（含 `browser` 代理操作 `flow.google.com`、Colab T4 批抠图与 Rust 客户端升级；遵循安全规范未写入任何邮箱、账号 ID、凭据或私照）。
+- **核心问题定位与修复**：
+  - **1. 消除「局限在方框里、像一张图片被切边」问题**：原 `studio_ref.jpg` (`4:5`) 贴近左右底边，经 `9:16` 视频生成后左下尾缘存在平直截断。现改为先在 Flow 用 `Nano Banana 3` 生成 `16:9` 四周大留白基准姿态图（坐姿枢纽 `hub_sit_wide` + 侧面走动枢纽 `hub_walk_wide`，`2720×1530`），再用 `Veo 3.1 - Lite` 输出 8 段 `16:9`（`1280×720`）宽画幅短片并按坐姿组/走动组分群裁切至 `384×384` RGBA PNG，实测全帧边界最大透明度 `max_border_alpha = 0`（无任何直边裁切）。同时在足底增加柔光接地阴影，默认尺寸提升至 `384px`（支持右键切换 `192/256/320/384/448px`）。
+  - **2. 免操作自主存活与 8 种动作**：在 [clips.rs](../apps/laypaw_win/src/clips.rs) 重构流式按需解码（`384×384` 全套 8 动作 640 帧常驻工作集反而降至 `26.25 MB`）、`0.22s` 状态切换淡入淡出，以及洗牌袋自主行为调度器：无需点击即可自主循环 `idle_breathe`（呼吸眨眼甩尾），随机穿插 `yawn_stretch`（大伸懒腰打哈欠）、`groom_paw`（舔爪洗脸）、`play_pounce`（直立扑空气）、`curious_look`（歪头张望）、`nap_sleep`（揣手打盹）以及 `walk_cycle`（调用 [travel.rs](../apps/laypaw_win/src/travel.rs) 规划真实桌面水平散步并支持左右转向）；摸头无缝触发 `pet_happy` 吐舌开心与飘心粒子。
+- **改动文件与构建证据**：
+  - 核心代码：[clips.rs](../apps/laypaw_win/src/clips.rs)、[config.rs](../apps/laypaw_win/src/config.rs)、[life.rs](../apps/laypaw_win/src/life.rs)、[win32.rs](../apps/laypaw_win/src/win32.rs)、[matte_clips_worker.py](../tools/colab_pet/matte_clips_worker.py)、[run_matte_clips.py](../tools/colab_pet/run_matte_clips.py)。
+  - 交付可执行文件与默认配置：[LayPaw-V2.exe](../build/laypaw_win/LayPaw-V2.exe)（因旧 `LayPaw.exe` 仍在用户桌面运行中未强杀覆盖，新版以 `LayPaw-V2.exe` 输出）、[laypaw_config.json](../build/laypaw_win/laypaw_config.json)（已默认指向 `my_cat`、`384px`、开启自主活动）。
+  - 视觉证据：[contact_sheet_v2.png](../build/my_cat/v2/contact_sheet_v2.png)、[matte_check_v2.png](../build/my_cat/v2/matte_check_v2.png)（海洋青/深色/浅色壁纸三对照）、[my_cat_v2_showcase.gif](../build/my_cat/my_cat_v2_showcase.gif)。
+- **已验证命令与结果**：
+  1. Colab T4 批量 BiRefNet 抠图（[matte_billing.json](../build/my_cat/v2/matte_billing.json)）：`640` 帧运行 `444.0s`（峰值显存 `5119.0 MB`），计费差值 `0.08 CCU`（余额 `394.57 -> 394.49 CCU`）；`colab sessions` 与 `colab usage` 终检确认无任何活跃会话（`Active assignments: 0`，`Usage rate: 0.00/hr`）。
+  2. `cargo test --locked --manifest-path apps/laypaw_win/Cargo.toml`：`25 passed; 0 failed`（零警告）。
+  3. `build\laypaw_win\LayPaw-V2.exe --smoke-test | Out-String`：`SMOKE_TEST_OK pet=my_cat size=384x384 tray_added=true last_render_ms=2.192 working_set_mb=26.25 private_mb=14.68`。
+  4. `build\laypaw_win\LayPaw-V2.exe --pet juzi --timer-test | Out-String`：`WM_TIMER_TEST elapsed=6.02 ticks=184 travel_px=985 frames=8 actual_window_ok=true settled=true`。
+  5. `python -B -X utf8 tools/verify.py`：`VERIFY_OK clean Step-1 checks passed.`。
+- **诚实视觉记录与下一步**：
+  - 其余 7 个动作四边完全留白无裁切；唯 `play_pounce` 直立最高点时耳尖略触及原始 720p 顶部边沿（属跳起极值帧）。整体已达到高还原真猫自主活体桌面体验，其余模块（水族馆/城市/仓鼠与任意照片一键自动生成链路）待后续继续开发，尚不作全功能正式版宣称。

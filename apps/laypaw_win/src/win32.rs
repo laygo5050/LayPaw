@@ -126,6 +126,8 @@ const CMD_IMPORT_PET: usize = 1004;
 const CMD_SIZE_192: usize = 1010;
 const CMD_SIZE_256: usize = 1011;
 const CMD_SIZE_320: usize = 1012;
+const CMD_SIZE_384: usize = 1013;
+const CMD_SIZE_448: usize = 1014;
 const CMD_TOPMOST: usize = 1020;
 const CMD_DOCK_CORNER: usize = 1021;
 const CMD_PAUSE: usize = 1022;
@@ -1014,7 +1016,16 @@ impl AppState {
         self.life.gaze(&mut self.sim, gaze, can_roam);
         self.sim.step(dt);
         if let Some(bank) = self.pack.clips.as_ref() {
-            self.clip_player.step(bank, dt, self.cfg.autonomous, &self.sim);
+            let area = monitor_work_area_at(self.cfg.x + size / 2, self.cfg.y + size / 2);
+            self.cfg.x = self.clip_player.step(
+                bank,
+                dt,
+                self.cfg.autonomous && !self.lbutton_down,
+                self.cfg.x,
+                size,
+                area,
+                &self.sim,
+            );
         }
         self.render_and_present(hwnd);
     }
@@ -1251,8 +1262,20 @@ impl AppState {
             add(
                 menu,
                 CMD_SIZE_320,
-                "尺寸：320px（大号）",
+                "尺寸：320px（默认大号）",
                 self.cfg.size_px == 320,
+            );
+            add(
+                menu,
+                CMD_SIZE_384,
+                "尺寸：384px（加大）",
+                self.cfg.size_px == 384,
+            );
+            add(
+                menu,
+                CMD_SIZE_448,
+                "尺寸：448px（超大桌面）",
+                self.cfg.size_px == 448,
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
@@ -1315,6 +1338,8 @@ impl AppState {
                 | CMD_SIZE_192
                 | CMD_SIZE_256
                 | CMD_SIZE_320
+                | CMD_SIZE_384
+                | CMD_SIZE_448
         ) {
             self.life.interrupt();
         }
@@ -1345,6 +1370,8 @@ impl AppState {
             CMD_SIZE_192 => self.set_size(hwnd, 192),
             CMD_SIZE_256 => self.set_size(hwnd, 256),
             CMD_SIZE_320 => self.set_size(hwnd, 320),
+            CMD_SIZE_384 => self.set_size(hwnd, 384),
+            CMD_SIZE_448 => self.set_size(hwnd, 448),
             CMD_TOPMOST => self.toggle_topmost(hwnd),
             CMD_DOCK_CORNER => self.dock_to_corner(hwnd),
             CMD_PAUSE => {
@@ -1715,7 +1742,10 @@ fn create_pet_window(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .subsec_nanos();
-        let life = Life::new(seed);
+        let mut life = Life::new(seed);
+        if test_clock {
+            life.force_walk_soon();
+        }
         let clip_player = ClipPlayer::new(seed ^ 0x9E37_79B9);
         let motion = Motion::load()?;
         if smoke_test || test_clock {
