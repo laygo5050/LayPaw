@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "name": "Juzi",
+  "size": 512,
+  "head_pivot_x": 0.54,
+  "head_pivot_y": 0.56,
+  "tail_pivot_x": 0.22,
+  "tail_pivot_y": 0.72,
+  "bell_pivot_x": 0.55,
+  "bell_pivot_y": 0.61,
+  "paws_ground_y": 0.92,
+  "eye_l_x": 0.4433811802232855,
+  "eye_l_y": 0.3444976076555024,
+  "eye_r_x": 0.7113237639553429,
+  "eye_r_y": 0.2958532695374801,
+  "max_gaze_shift": 0.017
+}

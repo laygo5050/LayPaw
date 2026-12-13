@@ -1,0 +1,24 @@
+# Generated outputs, dependencies, local configuration and sensitive files
+/build/
+node_modules/
+__pycache__/
+*.py[cod]
+*.npy
+*.npz
+*.nbi
+*.nbc
+.venv*/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+*.jsonl
+.ipynb_checkpoints/
+**/target/
+**/offline/
+**/cache-build/
+private/
+secrets/
+user-uploads/
