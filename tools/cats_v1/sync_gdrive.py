@@ -228,6 +228,53 @@ def sync_stage1() -> None:
     print(f"GDRIVE_STAGE1_OK  total_files={total_files} total_mb={total_bytes / (1024 * 1024):.2f}")
 
 
+def _sync_clip_stage(
+    stage_dir: Path,
+    pet_pack_dir: Path,
+    pet_id: str,
+    bundle_prefix: str,
+    target_id: str,
+    drive_label: str,
+    bundles_dir: Path,
+) -> tuple[int, int]:
+    """Pack and sync a Stage 3/4 clip directory and pet pack to a Drive folder."""
+    if not stage_dir.is_dir():
+        return 0, 0
+    files: list[Path] = [
+        stage_dir / "raw_contact.png",
+        stage_dir / "matted_contact.png",
+        stage_dir / "qa_report.json",
+        stage_dir / "matte_billing.json",
+        stage_dir / "flow_prompts.json",
+    ]
+    raw_videos_dir = stage_dir / "raw_videos"
+    if raw_videos_dir.is_dir():
+        raw_items: list[tuple[Path, str]] = [(raw_videos_dir, "raw_videos")]
+        extract_meta = stage_dir / "extract_meta.json"
+        if extract_meta.is_file():
+            raw_items.append((extract_meta, ""))
+        files.append(pack_tree_bundle(bundles_dir / f"{bundle_prefix}_raw_videos.zip", raw_items))
+
+    rev_videos_dir = stage_dir / "review_videos"
+    if rev_videos_dir.is_dir():
+        rev_items: list[tuple[Path, str]] = [(rev_videos_dir, "review_videos")]
+        if (stage_dir / "review").is_dir():
+            rev_items.append((stage_dir / "review", "review"))
+        if (stage_dir / "qa_report.json").is_file():
+            rev_items.append((stage_dir / "qa_report.json", ""))
+        files.append(pack_tree_bundle(bundles_dir / f"{bundle_prefix}_review_videos.zip", rev_items))
+
+    if pet_pack_dir.is_dir():
+        files.append(
+            pack_tree_bundle(
+                bundles_dir / f"{bundle_prefix}_pet_pack.zip",
+                [(pet_pack_dir, pet_id)],
+            )
+        )
+    _, _, total_b = sync_flat_files(files, target_id, drive_label)
+    return sum(1 for p in files if p.exists()), total_b
+
+
 def sync_stage23() -> None:
     cats_build = ROOT / "build" / "cats_v1"
     bundles_dir = cats_build / "bundles"
@@ -255,41 +302,47 @@ def sync_stage23() -> None:
         total_bytes += b2
         total_files += sum(1 for p in s2_files if p.exists())
 
-    if stage3_dir.is_dir():
-        s3_raw_bundle = pack_tree_bundle(
-            bundles_dir / "stage3_british_raw_videos.zip",
-            [
-                (stage3_dir / "raw_videos", "raw_videos"),
-                (stage3_dir / "extract_meta.json", ""),
-            ],
-        )
-        s3_rev_bundle = pack_tree_bundle(
-            bundles_dir / "stage3_british_review_videos.zip",
-            [
-                (stage3_dir / "review_videos", "review_videos"),
-                (stage3_dir / "review", "review"),
-                (stage3_dir / "qa_report.json", ""),
-            ],
-        )
-        s3_files = [
-            stage3_dir / "raw_contact.png",
-            stage3_dir / "matted_contact.png",
-            stage3_dir / "qa_report.json",
-            stage3_dir / "matte_billing.json",
-            s3_raw_bundle,
-            s3_rev_bundle,
-        ]
-        if pet_pack_dir.is_dir():
-            s3_pack_bundle = pack_tree_bundle(
-                bundles_dir / "stage3_british_pet_pack.zip",
-                [(pet_pack_dir, "british_blue")],
-            )
-            s3_files.append(s3_pack_bundle)
-        _, _, b3 = sync_flat_files(s3_files, stage3_id, "cats_v1/stage3_british")
-        total_bytes += b3
-        total_files += sum(1 for p in s3_files if p.exists())
+    f3, b3 = _sync_clip_stage(
+        stage_dir=stage3_dir,
+        pet_pack_dir=pet_pack_dir,
+        pet_id="british_blue",
+        bundle_prefix="stage3_british",
+        target_id=stage3_id,
+        drive_label="cats_v1/stage3_british",
+        bundles_dir=bundles_dir,
+    )
+    total_files += f3
+    total_bytes += b3
 
     print(f"GDRIVE_STAGE23_OK  total_files={total_files} total_mb={total_bytes / (1024 * 1024):.2f}")
+
+
+def sync_stage4() -> None:
+    cats_build = ROOT / "build" / "cats_v1"
+    bundles_dir = cats_build / "bundles"
+    pets_root = ROOT / "build" / "laypaw_win" / "assets" / "pets"
+
+    assets_root_id = ensure_folder(DRIVE_ROOT_NAME)
+    cats_v1_id = ensure_folder("cats_v1", assets_root_id)
+    stage4_id = ensure_folder("stage4", cats_v1_id)
+
+    total_bytes = 0
+    total_files = 0
+    for pet_id, dir_name in (("ragdoll", "stage4_ragdoll"), ("orange_tabby", "stage4_orange_tabby")):
+        sub_id = ensure_folder(pet_id, stage4_id)
+        fn, bn = _sync_clip_stage(
+            stage_dir=cats_build / dir_name,
+            pet_pack_dir=pets_root / pet_id,
+            pet_id=pet_id,
+            bundle_prefix=dir_name,
+            target_id=sub_id,
+            drive_label=f"cats_v1/stage4/{pet_id}",
+            bundles_dir=bundles_dir,
+        )
+        total_files += fn
+        total_bytes += bn
+
+    print(f"GDRIVE_STAGE4_OK  total_files={total_files} total_mb={total_bytes / (1024 * 1024):.2f}")
 
 
 def sync_local_dir(local_dir: Path, drive_rel_path: str) -> None:
@@ -319,6 +372,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Sync LayPaw assets and models to Google Drive.")
     parser.add_argument("--stage1", action="store_true", help="Sync Stage 1 Round 1 & Round 2 assets.")
     parser.add_argument("--stage23", action="store_true", help="Sync Stage 2 and Stage 3 British core bundles.")
+    parser.add_argument("--stage4", action="store_true", help="Sync Stage 4 Ragdoll and Orange Tabby bundles.")
     parser.add_argument(
         "--sync-dir",
         nargs=2,
@@ -327,7 +381,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not args.stage1 and not args.stage23 and not args.sync_dir:
+    if not args.stage1 and not args.stage23 and not args.stage4 and not args.sync_dir:
         parser.print_help()
         return 2
 
@@ -335,6 +389,8 @@ def main() -> int:
         sync_stage1()
     if args.stage23:
         sync_stage23()
+    if args.stage4:
+        sync_stage4()
     if args.sync_dir:
         sync_local_dir(Path(args.sync_dir[0]).resolve(), args.sync_dir[1])
     return 0

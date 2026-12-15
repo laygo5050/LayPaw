@@ -135,7 +135,7 @@ impl PetSim {
             let dy = (local_y_norm - self.last_hover_y).abs();
             if local_y_norm < 0.65 && dx + dy > 0.008 {
                 self.stroke_energy = (self.stroke_energy + (dx + dy) * 2.4).min(2.0);
-                if self.stroke_energy > 0.48 {
+                if self.stroke_energy > 0.72 {
                     self.trigger_pet(1.6);
                     self.stroke_energy = 0.25;
                 }
@@ -168,6 +168,26 @@ impl PetSim {
             self.spawn_heart();
             self.particle_cooldown = 0.28;
         }
+    }
+
+    pub fn trigger_click_reaction(&mut self, duration_sec: f32) {
+        if self.state == PetState::Paused {
+            return;
+        }
+        if matches!(self.state, PetState::Sleep | PetState::Letter) {
+            self.state = PetState::Idle;
+        }
+        if self.state != PetState::Dragging {
+            self.state = PetState::Petted;
+        }
+        self.pet_timer = self.pet_timer.max(duration_sec);
+        self.idle_timer = 0.0;
+        self.squash = self.squash.min(-0.06);
+        self.squash_vel = self.squash_vel.min(-1.55);
+        for _ in 0..3 {
+            self.spawn_heart();
+        }
+        self.particle_cooldown = 0.30;
     }
 
     pub fn toggle_letter(&mut self) {
@@ -240,12 +260,12 @@ impl PetSim {
         let rsz = self.next_rand01();
         self.particles.push(Particle {
             x: 0.54 + jitter * 0.28,
-            y: 0.11 + ry * 0.05,
+            y: 0.22 + ry * 0.08,
             vx: jitter * 0.07,
             vy: -0.20 - rvy * 0.07,
             age: 0.0,
             life: 1.25,
-            size: 0.044 + rsz * 0.014,
+            size: 0.052 + rsz * 0.016,
             kind: 0,
         });
     }
@@ -440,5 +460,20 @@ mod tests {
             sim.step(0.02);
         }
         assert_eq!(sim.state, PetState::Idle);
+    }
+
+    #[test]
+    fn click_reaction_always_bounces_and_spawns_hearts_even_when_already_petted() {
+        let mut sim = PetSim::new();
+        sim.trigger_pet(1.0);
+        assert!(sim.particle_cooldown > 0.0);
+        let initial_hearts = sim.particles.len();
+
+        sim.trigger_click_reaction(3.2);
+        assert_eq!(sim.state, PetState::Petted);
+        assert!(sim.pet_timer >= 3.2);
+        assert!(sim.squash <= -0.06);
+        assert!(sim.squash_vel <= -1.55);
+        assert_eq!(sim.particles.len(), initial_hearts + 3);
     }
 }

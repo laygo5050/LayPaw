@@ -133,6 +133,7 @@ pub struct ClipPlayer {
     was_user_idle: bool,
     seed: u32,
     was_petted: bool,
+    last_autonomous: Option<ClipKind>,
     bag: Vec<ClipKind>,
     trip: Option<Trip>,
     cache: Option<(ClipKind, usize, ImageLayer)>,
@@ -346,6 +347,7 @@ impl ClipPlayer {
             was_user_idle: false,
             seed: seed | 1,
             was_petted: false,
+            last_autonomous: None,
             bag: Vec::new(),
             trip: None,
             cache: None,
@@ -365,6 +367,7 @@ impl ClipPlayer {
         self.want_pet = false;
         self.was_user_idle = false;
         self.was_petted = false;
+        self.last_autonomous = None;
         self.bag.clear();
         self.trip = None;
         self.cache = None;
@@ -403,7 +406,14 @@ impl ClipPlayer {
     fn next_autonomous_behavior(&mut self, bank: &ClipBank) -> ClipKind {
         if self.bag.is_empty() {
             if !bank.weights.is_empty() {
+                let has_non_idle = bank
+                    .weights
+                    .iter()
+                    .any(|&(k, w)| k != ClipKind::Idle && w > 0);
                 for &(kind, w) in &bank.weights {
+                    if has_non_idle && kind == ClipKind::Idle {
+                        continue;
+                    }
                     for _ in 0..w.min(64) {
                         self.bag.push(kind);
                     }
@@ -427,7 +437,117 @@ impl ClipPlayer {
                 self.bag.swap(i, j);
             }
         }
-        self.bag.pop().unwrap_or(ClipKind::Idle)
+        if let Some(last) = self.last_autonomous {
+            if self.bag.last() == Some(&last) {
+                if let Some(pos) = self.bag.iter().position(|&k| k != last) {
+                    let end = self.bag.len() - 1;
+                    self.bag.swap(pos, end);
+                }
+            }
+        }
+        let picked = self.bag.pop().unwrap_or(ClipKind::Idle);
+        if picked != ClipKind::Idle {
+            self.last_autonomous = Some(picked);
+        }
+        picked
+    }
+
+    pub fn on_click(&mut self, bank: &ClipBank) {
+        self.want_wake = true;
+        self.sleep_loops_remaining = 0;
+        self.was_petted = true;
+        match self.kind {
+            ClipKind::Idle | ClipKind::Action(_) | ClipKind::Nap => {
+                if bank.pet.is_some() {
+                    self.want_pet = false;
+                    self.transition_to(ClipKind::Pet, bank);
+                }
+            }
+            ClipKind::Pet => {
+                self.want_pet = false;
+            }
+            ClipKind::Walk => {
+                self.trip = None;
+                self.want_pet = bank.pet.is_some();
+                if bank.sit_down.is_some() {
+                    self.transition_to(ClipKind::SitDown, bank);
+                } else if bank.pet.is_some() {
+                    self.want_pet = false;
+                    self.transition_to(ClipKind::Pet, bank);
+                } else {
+                    self.transition_to(ClipKind::Idle, bank);
+                }
+            }
+            ClipKind::Sleep => {
+                self.want_pet = bank.pet.is_some();
+                if bank.wake.is_some() {
+                    self.transition_to(ClipKind::Wake, bank);
+                } else if bank.pet.is_some() {
+                    self.want_pet = false;
+                    self.transition_to(ClipKind::Pet, bank);
+                } else {
+                    self.transition_to(ClipKind::Idle, bank);
+                }
+            }
+            ClipKind::StandUp | ClipKind::SitDown | ClipKind::LieDown | ClipKind::Wake => {
+                self.trip = None;
+                self.want_pet = bank.pet.is_some();
+            }
+        }
+    }
+
+    pub fn on_double_click(&mut self, bank: &ClipBank, x: i32, size: i32, area: WorkRect) {
+        self.want_wake = true;
+        self.sleep_loops_remaining = 0;
+        self.want_pet = false;
+        match self.kind {
+            ClipKind::Idle | ClipKind::Action(_) | ClipKind::Nap | ClipKind::Pet => {
+                if !bank.actions.is_empty() {
+                    let cur_idx = match self.kind {
+                        ClipKind::Action(i) => Some(i),
+                        _ => match self.last_autonomous {
+                            Some(ClipKind::Action(i)) => Some(i),
+                            _ => None,
+                        },
+                    };
+                    let next_idx = match cur_idx {
+                        Some(i) if bank.actions.len() > 1 => (i + 1) % bank.actions.len(),
+                        _ => (lcg_next(&mut self.seed) as usize) % bank.actions.len(),
+                    };
+                    let next_kind = ClipKind::Action(next_idx);
+                    self.last_autonomous = Some(next_kind);
+                    self.transition_to(next_kind, bank);
+                } else if bank.walk.is_some() {
+                    let prefer_left = (lcg_next(&mut self.seed) & 1) == 0;
+                    if let Some(mut trip) = Trip::plan(x, size, area, prefer_left, 1.5, 0.24) {
+                        let start_left = trip.advance(0.0).left;
+                        self.trip = Some(trip);
+                        if bank.stand_up.is_some() {
+                            self.transition_to(ClipKind::StandUp, bank);
+                        } else {
+                            self.transition_to(ClipKind::Walk, bank);
+                            self.facing_left = start_left;
+                        }
+                    }
+                }
+            }
+            ClipKind::Walk => {
+                self.trip = None;
+                if bank.sit_down.is_some() {
+                    self.transition_to(ClipKind::SitDown, bank);
+                } else {
+                    self.transition_to(ClipKind::Idle, bank);
+                }
+            }
+            ClipKind::Sleep => {
+                if bank.wake.is_some() {
+                    self.transition_to(ClipKind::Wake, bank);
+                } else {
+                    self.transition_to(ClipKind::Idle, bank);
+                }
+            }
+            ClipKind::StandUp | ClipKind::SitDown | ClipKind::LieDown | ClipKind::Wake => {}
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -458,8 +578,9 @@ impl ClipPlayer {
         idle_sleep_secs: u32,
     ) -> i32 {
         let is_petted = sim.state == PetState::Petted || sim.pet_blend > 0.35;
+        let is_idle_like = matches!(sim.state, PetState::Idle | PetState::Letter);
         let user_is_idle = autonomous
-            && sim.state == PetState::Idle
+            && is_idle_like
             && bank.sleep.is_some()
             && user_idle_secs >= idle_sleep_secs;
         let user_resumed = !user_is_idle && self.was_user_idle;
@@ -577,7 +698,7 @@ impl ClipPlayer {
         }
 
         if self.kind == ClipKind::Walk {
-            if !autonomous || sim.state != PetState::Idle || user_is_idle {
+            if !autonomous || !is_idle_like || user_is_idle {
                 self.trip = None;
                 if bank.sit_down.is_some() {
                     self.transition_to(ClipKind::SitDown, bank);
@@ -623,7 +744,7 @@ impl ClipPlayer {
                     } else if bank.sleep.is_some() {
                         self.transition_to(ClipKind::Sleep, bank);
                     }
-                } else if autonomous && sim.state == PetState::Idle {
+                } else if autonomous && is_idle_like {
                     if self.idle_loops_remaining <= completed {
                         let pick = self.next_autonomous_behavior(bank);
                         if pick == ClipKind::Walk {
@@ -663,7 +784,7 @@ impl ClipPlayer {
             }
             ClipKind::StandUp => {
                 if autonomous
-                    && sim.state == PetState::Idle
+                    && is_idle_like
                     && !user_is_idle
                     && !self.want_pet
                     && !is_petted
@@ -800,7 +921,7 @@ impl ClipPlayer {
 
     pub fn render(&mut self, bank: &ClipBank, renderer: &mut PetRenderer, sim: &PetSim) {
         let size = (renderer.buffer.len() as f64 / 4.0).sqrt() as usize;
-        let stretch = (1.0 + sim.squash * 0.40).clamp(0.88, 1.12);
+        let stretch = (1.0 + sim.squash * 0.70).clamp(0.84, 1.16);
         let cur = self.ensure_cached(bank);
         if let Ok(sprite) = cur {
             blit_sprite_bgra(
@@ -1304,5 +1425,57 @@ mod tests {
             }
         }
         assert!(yawn_cnt > blink_cnt);
+    }
+
+    #[test]
+    fn autonomous_bag_skips_idle_and_avoids_consecutive_repeats() {
+        let mut bank = make_pose_bank();
+        bank.weights = vec![
+            (ClipKind::Idle, 5),
+            (ClipKind::Action(0), 2),
+            (ClipKind::Action(1), 2),
+            (ClipKind::Walk, 2),
+        ];
+        let mut player = ClipPlayer::new(13);
+        let mut prev: Option<ClipKind> = None;
+        for _ in 0..24 {
+            let pick = player.next_autonomous_behavior(&bank);
+            assert_ne!(pick, ClipKind::Idle);
+            if let Some(p) = prev {
+                assert_ne!(pick, p, "same autonomous clip repeated twice in a row");
+            }
+            prev = Some(pick);
+        }
+    }
+
+    #[test]
+    fn click_immediately_triggers_pet_and_double_click_cycles_actions() {
+        let bank = make_pose_bank();
+        let mut player = ClipPlayer::new(21);
+        let area = WorkRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+
+        // Single click while idle immediately plays Pet clip
+        player.on_click(&bank);
+        assert_eq!(player.kind, ClipKind::Pet);
+
+        // Single click while sleeping wakes up and queues Pet
+        player.kind = ClipKind::Sleep;
+        player.on_click(&bank);
+        assert_eq!(player.kind, ClipKind::Wake);
+        assert!(player.want_pet);
+
+        // Double click cycles through actions cleanly without repeating
+        player.kind = ClipKind::Idle;
+        player.on_double_click(&bank, 500, 384, area);
+        let first_action = player.kind;
+        assert!(matches!(first_action, ClipKind::Action(_)));
+        player.on_double_click(&bank, 500, 384, area);
+        assert!(matches!(player.kind, ClipKind::Action(_)));
+        assert_ne!(player.kind, first_action);
     }
 }

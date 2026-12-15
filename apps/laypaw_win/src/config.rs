@@ -30,7 +30,7 @@ impl Default for AppConfig {
             x: 0,
             y: 0,
             has_saved_pos: false,
-            size_px: 256,
+            size_px: 384,
             always_on_top: true,
             paused: false,
             autonomous: true,
@@ -47,7 +47,8 @@ impl AppConfig {
             211..=288 => 256,
             289..=352 => 320,
             353..=416 => 384,
-            _ => 448,
+            417..=480 => 448,
+            _ => 512,
         }
     }
 
@@ -222,5 +223,8 @@ mod tests {
         let (cx, cy) = clamp_to_work_area(-2500, 1200, 192, neg_work);
         assert!(cx >= neg_work.left - 48 && cx < 0);
         assert!(cy <= neg_work.bottom);
+
+        assert_eq!(AppConfig::default().size_px, 384);
+        assert_eq!(AppConfig::clamp_size(512), 512);
     }
 }

@@ -472,3 +472,89 @@ LayPaw 是轻量的 Windows 桌面软件。用户要先实现四个离线模块�
   - 2 分钟自主活动录像已由 `laypaw.exe --export-clip-demo` 生成并通过 `autonomous_2min.csv` 轨迹确认覆盖 `Idle / Action / StandUp / Walk / SitDown / LieDown / Sleep / Wake / Pet`；全长 49 个输出 MP4 未逐一打开播放器抽播（已通过自动化 QA 与 `matted_contact.png` + `raw_contact.png` 目视抽检）。
   - 阶段二与阶段三产物尚未重新同步至 Google Drive（此前网络代理上传超时取消），需同步时再执行 `tools/cats_v1/sync_gdrive.py`。
   - **停下等待用户验收第三阶段**：请查看 [build/cats_v1/stage3_british/review/index.html](../build/cats_v1/stage3_british/review/index.html)、[autonomous_2min.mp4](../build/cats_v1/stage3_british/review_videos/autonomous_2min.mp4) 或直接运行 `apps\laypaw_win\target\release\laypaw.exe --pet british_blue` 实机体验，确认英短无问题后再估算额度并开启第四阶段（布偶 + 橘猫）。
+
+---
+
+## 2026-12-15 · 修复第三阶段英短蓝猫反馈问题（尺寸偏小 / 动作重复 / 点击无明显反应）
+
+- **实际执行者与决策来源**：Antigravity（针对用户对 `british_blue` 的三项实机反馈完成代码修复与离线验证；**未开启第四阶段，未触动 `my_cat`，Flow 消耗 0 点，Colab 消耗 0 CCU**）。
+- **根因定位与代码改动**：
+  1. **窗口偏小**：[config.rs](../apps/laypaw_win/src/config.rs) 默认 `size_px` 由 `256` 提升至 `384`，`clamp_size` 新增 `512px` 档位；[win32.rs](../apps/laypaw_win/src/win32.rs) 右键菜单新增 `尺寸：512px（超大桌面）`（`CMD_SIZE_512`）并将 `384px` 设为默认大号。
+  2. **动作几秒就重复**：
+     - [clips.rs](../apps/laypaw_win/src/clips.rs) 抽出 `last_autonomous` 去重，洗牌袋当存在非 `Idle` 动作时跳过重复塞入 `Idle` 并在袋尾与上次动作相同时与非重复项交换，避免动作连播重复；同时 `step_with_idle` 将 `PetState::Letter` 视为待机类状态。
+     - [win32.rs](../apps/laypaw_win/src/win32.rs) 在 `AppState::animate` 中对带 `clips` 的宠物每帧清零遗留 `sim.idle_timer`，避免 180s 计时与 Win32 `GetLastInputInfo` 冲突导致一直打盹/重播。
+     - [build_stage3.py](../tools/cats_v1/build_stage3.py) 将 `british_blue` 打包权重调整为 `{"walk": 3, "yawn": 3, "groom": 2, "look": 2, "blink": 2, "sleep": 1}`（保留 `yawn` 最高频同时避免压制其它动作）。
+  3. **点击没啥反应**：
+     - [physics.rs](../apps/laypaw_win/src/physics.rs) 新增 `trigger_click_reaction()`（唤醒并切 `Petted`、立即下压回弹 `squash <= -0.06` / `squash_vel <= -1.55`、在头部附近 `y=0.22..0.30` 立即生成 3 颗更大爱心），并将悬停抚摸阈值由 `0.48` 提高到 `0.72` 避免移动鼠标时提前误触发。
+     - [clips.rs](../apps/laypaw_win/src/clips.rs) 增强渲染挤压系数（`0.40 -> 0.70`），新增 `on_click()`（坐/动作态直接切入 `Pet`，行走/睡眠中即时打断并排队 `Pet`）与 `on_double_click()`（立即切换不同交互动作或散步）。
+     - [win32.rs](../apps/laypaw_win/src/win32.rs) 在左键单击（非拖拽）、左键双击、托盘双击及菜单“摸摸”接入上述即时反馈；带 `clips` 的宠物右键菜单隐藏不适用的“叼起信封”。
+- **复现命令与实测结果**：
+  1. `cargo test --locked --manifest-path apps/laypaw_win/Cargo.toml`：`test result: ok. 33 passed; 0 failed; 0 ignored`（含 3 项新增/扩展单测，0 警告）。
+  2. `cargo build --locked --release --manifest-path apps/laypaw_win/Cargo.toml`：0 警告编译产出 [laypaw.exe](../apps/laypaw_win/target/release/laypaw.exe)（`8,785,920` 字节），并已同步至 [LayPaw.exe](../build/laypaw_win/LayPaw.exe)。
+  3. `py -B -X utf8 tools/verify.py`：`OK multi-pet auto-rigging & single-image synthesis checks`、`OK error recovery & existing-pet preservation checks`、Rust `33 passed; 0 failed`、`OK python syntax checked (19 files under tools/)`、`VERIFY_OK clean Step-1 checks passed.`。
+  4. `apps\laypaw_win\target\release\laypaw.exe --pet my_cat --smoke-test`：`SMOKE_TEST_OK pet=my_cat size=384x384 tray_added=true last_render_ms=3.887 working_set_mb=33.22 private_mb=14.71`。
+- **未测项与下一步**：
+  - 当前工作区未拉取到 `british_blue` 资产包（`LayPaw-Assets` 未在当前登录的 Google Drive 账号下找到），本次未在真实 `british_blue` 12 段视频包上实机点按测试；已更新 `british_blue` 后续打包脚本与客户端二进制，待拉取 `british_blue` 资源包或更新现有 `british_blue/profile.json` 后即可实机复测，确认无误后再估算并开启第四阶段（布偶 + 橘猫）。
+
+---
+
+## 2026-12-15 · 拉取阶段二/三云盘资产并实测 `british_blue` 修复 + 完成第四阶段管线与提示词就绪
+
+- **实际执行者与决策来源**：Antigravity（完成云盘素材恢复、新版客户端对真实 `british_blue` 12 动作包的实测验收，以及第四阶段布偶/橘猫流水线与提示词清单准备；因内置浏览器端 `flow.google.com` 未登录触发 `LOGIN_REQUIRED`，**未生成任何视频，Flow 消耗 0 点，Colab 消耗 0 CCU，未触动 `my_cat`（649 个文件 SHA-256 一致）**）。
+- **实际变更与产物**：
+  1. **云盘素材拉取与实机配置同步**：从已连接的 Google Drive `LayPaw-Assets/cats_v1/` 拉取并解包 `stage2`（`british_blue`、`ragdoll`、`orange_tabby` 各 6 张基础姿势图）及 `stage3_british`（12 段原片 MP4、`british_blue` 透明帧宠物包、QA 报告与对照拼图）；更新 `build/laypaw_win/assets/pets/british_blue/profile.json` 权重为 `{"walk": 3, "yawn": 3, "groom": 2, "look": 2, "blink": 2, "sleep": 1}`，更新 [laypaw_config.json](../build/laypaw_win/laypaw_config.json) 默认宠物为 `british_blue`、`384px`、开启 `autonomous` 与 `idle_sleep_secs: 180`。
+  2. **第四阶段管线泛化与提示词生成**：
+     - [build_stage3.py](../tools/cats_v1/build_stage3.py)：新增 `CAT_PROFILES`（配置英短、布偶 `blink: 4`、橘猫 `sleep: 4` 性格权重与目录映射）、`--stage-dir`、`--write-prompts`，消除对 `stage3_british` 与单猫标题的硬编码。
+     - [sync_gdrive.py](../tools/cats_v1/sync_gdrive.py)：抽取 `_sync_clip_stage()` 并新增 `--stage4` 同步入口，将 `stage4_ragdoll` 与 `stage4_orange_tabby` 对应到云盘 `LayPaw-Assets/cats_v1/stage4/{ragdoll,orange_tabby}/`。
+     - 生成并校验两只猫的 12 动作 Veo 3.1 Lite 提示词与首尾姿势锚点清单：[stage4_ragdoll/flow_prompts.json](../build/cats_v1/stage4_ragdoll/flow_prompts.json)、[stage4_orange_tabby/flow_prompts.json](../build/cats_v1/stage4_orange_tabby/flow_prompts.json)。
+- **复现命令与实测结果**：
+  1. `build\laypaw_win\LayPaw.exe --pet british_blue --smoke-test`：`SMOKE_TEST_OK pet=british_blue size=384x384 tray_added=true last_render_ms=3.393 working_set_mb=32.15 private_mb=14.43`。
+  2. `apps\laypaw_win\target\release\laypaw.exe --pet british_blue --idle-perf-test 5`：`IDLE_PERF_TEST_OK pet=british_blue elapsed_s=5.02 ticks=104 cpu_1core_pct=12.144 cpu_system_pct=0.759 ws_mb=26.16 peak_ws_mb=26.16 priv_mb=14.42 peak_priv_mb=14.42`。
+  3. `py -B -X utf8 tools/cats_v1/build_stage3.py --export-review --pet-id british_blue`：`STAGE3_REVIEW_OK clips=12`；[qa_report.json](../build/cats_v1/stage3_british/qa_report.json) `global_max_border_alpha = 0`；[autonomous_2min.csv](../build/cats_v1/stage3_british/autonomous_2min.csv)（2,880 帧、16 次切换）经校验零非法姿势跳变、零连续重复动作，完整覆盖 `Idle / Action(1..2) / StandUp / Walk / SitDown / LieDown / Sleep / Wake / Pet`。
+  4. `py -B -X utf8 tools/cats_v1/build_stage3.py --write-prompts --pet-id ragdoll` 与 `--pet-id orange_tabby`：均通过 12 条动作与 `S_aligned/W_aligned/Z_aligned` 路径存在性校验。
+  5. `py -B -X utf8 tools/colab_pet/test_matte_clips.py`：`MATTE_CLIPS_TESTS_OK`。
+  6. `py -B -X utf8 tools/verify.py`：Rust `33 passed; 0 failed`、19 个 Python 文件语法检查通过、`VERIFY_OK clean Step-1 checks passed.`。
+- **阻塞项与下一步**：
+  - **Flow 浏览器未登录（阻塞第四阶段出片）**：内置浏览器检查 `https://flow.google.com/` 重定向至公开页 `/about`（`LOGIN_REQUIRED`），需用户在内置浏览器登录后即可立即启动布偶与橘猫共 24 段动作视频生成（预计 Flow `240–290` 点、Colab `0.65–1.0 CCU`）。
+  - 同时用户账号上仍存在 1 个外部 T4 Colab 会话（`1.32 CCU/h`），本次未擅自终止，待用户确认是否关停或用于后续批抠图。
+
+---
+
+## 2026-12-15 · 第四阶段完成（布偶猫 `ragdoll` 与橘猫 `orange_tabby` 各 12 段动作全部交付）
+
+- **实际执行者与决策来源**：Antigravity（用户完成内置浏览器登录并手动将 6 张 `S_aligned/W_aligned/Z_aligned` 上传至 Flow 项目媒体库后，由 `browser` 子代理在 `flow.google.com` 依次生成下载布偶猫 12 段、橘猫 12 段原片，随后在 Colab T4 完成 BiRefNet `384×384` 批抠图、本地打包、2 分钟自主录像及全项校验；**未触动 `my_cat`（649 个文件保持完整）与 `british_blue`**）。
+- **交付文件路径清单**：
+  - **三只代表猫统一总览页**：[build/cats_v1/review_all_v1.html](../build/cats_v1/review_all_v1.html)
+  - **布偶猫（`ragdoll`，1,098 帧，性格偏慢眨眼 `blink: 4`）**：
+    - Windows 宠物包：`build/laypaw_win/assets/pets/ragdoll/`（`1,108` 个文件，`rig.json`、`clips.json`、`profile.json` 及 12 动作 RGBA 帧）
+    - 原片与验收资料：`build/cats_v1/stage4_ragdoll/raw_videos/*.mp4`、[raw_contact.png](../build/cats_v1/stage4_ragdoll/raw_contact.png)、[matted_contact.png](../build/cats_v1/stage4_ragdoll/matted_contact.png)、[qa_report.json](../build/cats_v1/stage4_ragdoll/qa_report.json)、[matte_billing.json](../build/cats_v1/stage4_ragdoll/matte_billing.json)、[review/index.html](../build/cats_v1/stage4_ragdoll/review/index.html)、[autonomous_2min.mp4](../build/cats_v1/stage4_ragdoll/review_videos/autonomous_2min.mp4)
+  - **橘猫（`orange_tabby`，1,072 帧，性格偏睡觉 `sleep: 4`）**：
+    - Windows 宠物包：`build/laypaw_win/assets/pets/orange_tabby/`（`1,082` 个文件，`rig.json`、`clips.json`、`profile.json` 及 12 动作 RGBA 帧）
+    - 原片与验收资料：`build/cats_v1/stage4_orange_tabby/raw_videos/*.mp4`、[raw_contact.png](../build/cats_v1/stage4_orange_tabby/raw_contact.png)、[matted_contact.png](../build/cats_v1/stage4_orange_tabby/matted_contact.png)、[qa_report.json](../build/cats_v1/stage4_orange_tabby/qa_report.json)、[matte_billing.json](../build/cats_v1/stage4_orange_tabby/matte_billing.json)、[review/index.html](../build/cats_v1/stage4_orange_tabby/review/index.html)、[autonomous_2min.mp4](../build/cats_v1/stage4_orange_tabby/review_videos/autonomous_2min.mp4)
+  - **可执行客户端**：[build/laypaw_win/LayPaw.exe](../build/laypaw_win/LayPaw.exe)（右键「切换宠物」可在 `英短蓝猫` / `布偶猫` / `橘猫` / `my_cat` 间热切换）。
+- **实际额度消耗与失败重来次数**：
+  - **Flow 额度**：**`240` 点**（`990 → 750` 点；`Veo 3.1 - Lite`、`16:9`、`720p`、`8s`、`x1`，布偶 `120` 点 + 橘猫 `120` 点）；**`0` 次失败、重试或人机拦截**。
+  - **Colab 额度**：账户总余额 **`359.04 → 358.39 CCU`**（净消耗 **`0.65 CCU`**）：
+    - 布偶猫（T4 `laypaw-matte`，`1,098` 帧、`830.0s`、峰值显存 `2,781.2 MB`）：理论 `0.2698 CCU`，余额 `359.04 → 358.83 CCU`（API 差值 `0.21 CCU`），0 次重试。
+    - 橘猫：首次上传分块合并时发生 **1 次** `colab exec` WebSocket 瞬断超时（`laypaw-matte` 已在 `finally` 自动停机释放），重试一次成功（`1,072` 帧、`824.1s`、峰值显存 `2,781.2 MB`、理论 `0.2678 CCU`，余额 `358.72 → 358.39 CCU`）。
+    - 终检 `colab sessions` 与 `colab usage`：`No active sessions found on server.`、`Active assignments: 0`、`Usage rate: 0.00/hr`、`Current balance: 358.39 compute units`。
+- **逐项验收清单实测数据**：
+  1. **有没有拖影**：无拖影。沿用静止区（两邻帧差 `< 24`）3 帧平滑且 4 段过渡禁用首尾环绕；经目视检查两只猫的 `matted_contact.png`（深色 `#1e2128` 与浅色 `#f4f1eb`）与全帧孤立前景检查（橘猫 1,072 帧仅 13 帧存在 1–3 px 胡须尖端像素，无背景噪点残留），边缘干净。
+  2. **切换动作时有没有跳帧或重影**：无交叉淡化重影。`autonomous_2min.csv`（各 `2,880` 帧、`16` 次切换）经校验零非法姿势跳变、零连续重复动作。同姿势端点最大 MAD（RGBA 0–255）：
+     - 布偶猫：`S = 0.993`、`W = 3.618`、`Z = 0.616`
+     - 橘猫：`S = 1.875`、`W = 4.961`、`Z = 0.612`
+  3. **猫的大小有没有变 / 地面线一致吗**：各自全部 12 段动作共享统一缩放系数与对齐地面线（`384×384` 画布）：
+     - 布偶猫：`unified_scale = 0.366972`，静态/循环 `bottom_y` 集中于 `344–352 px`（过渡伸展帧 `343–367 px`）。
+     - 橘猫：`unified_scale = 0.346487`，静态/循环 `bottom_y` 集中于 `342–346 px`（过渡伸展帧 `340–367 px`）。
+  4. **边缘有没有被切掉**：没有。两只猫 `qa_report.json` 与 `matte_billing.json` 均实测 **`global_max_border_alpha = 0`**。
+  5. **性能占用实测（384×384 主动渲染 5 秒 `--idle-perf-test 5` + 冒烟测试）**：
+     - 布偶猫：`SMOKE_TEST_OK` 单帧 `2.097 ms`、Working Set `26.32 MB`、Private `14.77 MB`；5 秒测试 `105 ticks`、单核 CPU `10.293%`（16 线程整机 `0.643%`）。
+     - 橘猫：`SMOKE_TEST_OK` 单帧 `3.004 ms`、Working Set `26.32 MB`、Private `14.76 MB`；5 秒测试 `105 ticks`、单核 CPU `9.938%`（16 线程整机 `0.621%`）。
+     - 注：本轮以 5 秒主动渲染替代 10 分钟长跑（长期锁屏/非锁屏 10 分钟基线已在阶段三 `british_blue` 测得整机 `~0.20%–0.23%`）。
+- **复现验证命令与通过结果**：
+  1. `py -B -X utf8 tools/colab_pet/test_matte_clips.py`：`MATTE_CLIPS_TESTS_OK`。
+  2. `py -B -X utf8 tools/verify.py`：Rust `33 passed; 0 failed`、19 个 Python 文件语法检查通过、`VERIFY_OK clean Step-1 checks passed.`。
+- **未测/待后续项与下一步**：
+  - 全量 96 条分场景 MP4（两只猫各 48 条）未逐一打开视频播放器全片播放，已通过 `raw_contact.png`、`matted_contact.png` 目视全检、`qa_report.json` 与 `autonomous_2min.csv` 轨迹校验以及 `--smoke-test` / `--idle-perf-test` 实机验证。
+  - **Google Drive 云盘归档完成**：已上传并核验 `LayPaw-Assets/cats_v1/review_all_v1.html`、`stage4/ragdoll/`（8 个文件共 `55.94 MB`，含原图接触表、抠图接触表、提示词与原片/验收/宠物恢复包）、`stage4/orange_tabby/`（8 个文件共 `57.07 MB`），并原地更新 `stage3_british/` 下的新版 `stage3_british_pet_pack.zip`（`26.40 MB`）与 `stage3_british_review_videos.zip`（`10.20 MB`）。
+  - 请用户查看 [build/cats_v1/review_all_v1.html](../build/cats_v1/review_all_v1.html) 并运行 [LayPaw.exe](../build/laypaw_win/LayPaw.exe) 右键切换三只代表猫实机体验确认。

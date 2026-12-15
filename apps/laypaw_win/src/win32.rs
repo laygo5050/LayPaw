@@ -128,6 +128,7 @@ const CMD_SIZE_256: usize = 1011;
 const CMD_SIZE_320: usize = 1012;
 const CMD_SIZE_384: usize = 1013;
 const CMD_SIZE_448: usize = 1014;
+const CMD_SIZE_512: usize = 1015;
 const CMD_TOPMOST: usize = 1020;
 const CMD_DOCK_CORNER: usize = 1021;
 const CMD_PAUSE: usize = 1022;
@@ -1083,6 +1084,9 @@ impl AppState {
             gaze = (gx.clamp(-1.8, 1.8), gy.clamp(-1.3, 1.3));
         }
         self.life.gaze(&mut self.sim, gaze, can_roam);
+        if self.pack.clips.is_some() && self.sim.state == PetState::Idle {
+            self.sim.idle_timer = 0.0;
+        }
         self.sim.step(dt);
         if let Some(bank) = self.pack.clips.as_ref() {
             let area = monitor_work_area_at(self.cfg.x + size / 2, self.cfg.y + size / 2);
@@ -1283,17 +1287,19 @@ impl AppState {
                 &format!("摸摸 {}", self.pack.rig.display_name),
                 false,
             );
-            let letter_txt = if self.sim.state == crate::physics::PetState::Letter {
-                "收起信封"
-            } else {
-                "叼起信封"
-            };
-            add(
-                menu,
-                CMD_LETTER,
-                letter_txt,
-                self.sim.state == crate::physics::PetState::Letter,
-            );
+            if self.pack.clips.is_none() {
+                let letter_txt = if self.sim.state == crate::physics::PetState::Letter {
+                    "收起信封"
+                } else {
+                    "叼起信封"
+                };
+                add(
+                    menu,
+                    CMD_LETTER,
+                    letter_txt,
+                    self.sim.state == crate::physics::PetState::Letter,
+                );
+            }
             let sleep_txt = if self.sim.state == crate::physics::PetState::Sleep {
                 "唤醒宠物"
             } else {
@@ -1328,26 +1334,32 @@ impl AppState {
             add(
                 menu,
                 CMD_SIZE_256,
-                "尺寸：256px（标准）",
+                "尺寸：256px（小号）",
                 self.cfg.size_px == 256,
             );
             add(
                 menu,
                 CMD_SIZE_320,
-                "尺寸：320px（默认大号）",
+                "尺寸：320px（标准）",
                 self.cfg.size_px == 320,
             );
             add(
                 menu,
                 CMD_SIZE_384,
-                "尺寸：384px（加大）",
+                "尺寸：384px（默认大号）",
                 self.cfg.size_px == 384,
             );
             add(
                 menu,
                 CMD_SIZE_448,
-                "尺寸：448px（超大桌面）",
+                "尺寸：448px（加大）",
                 self.cfg.size_px == 448,
+            );
+            add(
+                menu,
+                CMD_SIZE_512,
+                "尺寸：512px（超大桌面）",
+                self.cfg.size_px == 512,
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
@@ -1412,6 +1424,7 @@ impl AppState {
                 | CMD_SIZE_320
                 | CMD_SIZE_384
                 | CMD_SIZE_448
+                | CMD_SIZE_512
         ) {
             self.life.interrupt();
         }
@@ -1425,7 +1438,12 @@ impl AppState {
                 self.save_cfg();
             }
             CMD_PET => {
-                self.sim.trigger_pet(2.4);
+                if let Some(bank) = self.pack.clips.as_ref() {
+                    self.sim.trigger_click_reaction(3.2);
+                    self.clip_player.on_click(bank);
+                } else {
+                    self.sim.trigger_pet(2.4);
+                }
                 self.render_and_present(hwnd);
             }
             CMD_LETTER => {
@@ -1444,6 +1462,7 @@ impl AppState {
             CMD_SIZE_320 => self.set_size(hwnd, 320),
             CMD_SIZE_384 => self.set_size(hwnd, 384),
             CMD_SIZE_448 => self.set_size(hwnd, 448),
+            CMD_SIZE_512 => self.set_size(hwnd, 512),
             CMD_TOPMOST => self.toggle_topmost(hwnd),
             CMD_DOCK_CORNER => self.dock_to_corner(hwnd),
             CMD_PAUSE => {
@@ -1574,7 +1593,18 @@ unsafe extern "system" fn wnd_proc(
             ReleaseCapture();
             if !state.cfg.paused {
                 state.life.interrupt();
-                state.sim.toggle_letter();
+                if let Some(bank) = state.pack.clips.as_ref() {
+                    let area = monitor_work_area_at(
+                        state.cfg.x + state.cfg.size_px / 2,
+                        state.cfg.y + state.cfg.size_px / 2,
+                    );
+                    state.sim.trigger_click_reaction(2.4);
+                    state
+                        .clip_player
+                        .on_double_click(bank, state.cfg.x, state.cfg.size_px, area);
+                } else {
+                    state.sim.toggle_letter();
+                }
             }
             state.render_and_present(hwnd);
             state.update_timer_cadence(hwnd);
@@ -1651,7 +1681,12 @@ unsafe extern "system" fn wnd_proc(
                     state.save_cfg();
                 } else {
                     if !state.cfg.paused {
-                        state.sim.trigger_pet(2.2);
+                        if let Some(bank) = state.pack.clips.as_ref() {
+                            state.sim.trigger_click_reaction(3.2);
+                            state.clip_player.on_click(bank);
+                        } else {
+                            state.sim.trigger_pet(2.2);
+                        }
                     }
                 }
                 state.render_and_present(hwnd);
@@ -1669,7 +1704,12 @@ unsafe extern "system" fn wnd_proc(
                 state.show_context_menu(hwnd);
             } else if sub_msg == WM_LBUTTONDBLCLK && !state.cfg.paused {
                 state.life.interrupt();
-                state.sim.trigger_pet(2.0);
+                if let Some(bank) = state.pack.clips.as_ref() {
+                    state.sim.trigger_click_reaction(3.2);
+                    state.clip_player.on_click(bank);
+                } else {
+                    state.sim.trigger_pet(2.0);
+                }
                 state.render_and_present(hwnd);
             }
             0

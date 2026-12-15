@@ -1,8 +1,9 @@
-"""Stage 3 pipeline for LayPaw V1 British Shorthair: extract/trim, inspect, package, and export review videos."""
+"""Stage 3 & 4 pipeline for LayPaw V1 cats: prompt manifests, extract/trim, inspect, package, and review."""
 
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import shutil
 import subprocess
@@ -16,9 +17,59 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 ROOT = Path(__file__).resolve().parents[2]
-STAGE3_DIR = ROOT / "build" / "cats_v1" / "stage3_british"
-RAW_DIR = STAGE3_DIR / "raw_videos"
+STAGE2_ROOT = ROOT / "build" / "cats_v1" / "stage2"
 ASSETS_PETS_ROOT = ROOT / "build" / "laypaw_win" / "assets" / "pets"
+
+CAT_PROFILES: dict[str, dict] = {
+    "british_blue": {
+        "display_name": "英短蓝猫",
+        "stage_dir": ROOT / "build" / "cats_v1" / "stage3_british",
+        "weights": {"walk": 3, "yawn": 3, "groom": 2, "look": 2, "blink": 2, "sleep": 1},
+        "subject": "pure solid blue-grey British Shorthair cat with plush dense coat, round chubby face, large round copper-orange eyes, no white fur",
+    },
+    "ragdoll": {
+        "display_name": "布偶猫",
+        "stage_dir": ROOT / "build" / "cats_v1" / "stage4_ragdoll",
+        "weights": {"blink": 4, "walk": 2, "groom": 2, "look": 2, "yawn": 2, "sleep": 1},
+        "subject": "seal point Ragdoll cat with white mittens, deep blue eyes, long silky fur, gentle expression",
+    },
+    "orange_tabby": {
+        "display_name": "橘猫",
+        "stage_dir": ROOT / "build" / "cats_v1" / "stage4_orange_tabby",
+        "weights": {"sleep": 4, "walk": 2, "yawn": 2, "groom": 2, "look": 2, "blink": 1},
+        "subject": "orange tabby cat with lighter cream chin and chest, round amber eyes, chubby round face",
+    },
+}
+
+DEFAULT_WEIGHTS: dict[str, int] = {
+    "walk": 2,
+    "yawn": 2,
+    "groom": 2,
+    "look": 2,
+    "blink": 2,
+    "sleep": 1,
+}
+
+CLIP_PROMPT_ACTIONS: dict[str, str] = {
+    "idle": "gently breathing, blinking twice softly, slight tail tip sway, occasional subtle ear twitch, returning smoothly to the exact sitting pose",
+    "walk": "walking in place smoothly in profile facing right with natural paw steps, staying centered in frame, seamless loop",
+    "stand_up": "slowly standing up from sitting and turning smoothly into a right-facing side walking stance",
+    "sit_down": "slowly stopping from the side stance, turning back toward the camera and sitting down smoothly into the exact sitting pose",
+    "lie_down": "slowly lowering down onto its belly, tucking both front paws neatly underneath into a loaf pose, and gently closing its eyes",
+    "sleep": "sleeping peacefully in a tucked loaf pose with eyes closed, slow gentle breathing, occasional tiny ear twitch",
+    "wake": "slowly opening its eyes, stretching forward gently, and rising smoothly back into the exact sitting pose",
+    "pet": "happily squinting eyes in enjoyment, leaning gently as if being petted on the head, returning smoothly to the sitting pose",
+    "blink": "looking calmly at the camera, performing a soft affectionate slow blink, then opening eyes smoothly",
+    "groom": "lifting one front paw gently to lick it and softly wiping its cheek, then returning neatly to the sitting pose",
+    "yawn": "opening its mouth wide for a cozy yawn and gently closing it back into a relaxed sitting pose",
+    "look": "tilting its head curiously to look toward one side and smoothly turning back to face the camera",
+}
+
+PROMPT_TAIL = (
+    "Slow natural motion, completely locked static camera with no zoom, no pan, and no camera shake, "
+    "unchanged plain light grey seamless studio background, cat stays centered in frame at constant scale, "
+    "sharp focus, no motion blur, seamless start-to-end frame continuity."
+)
 
 CLIPS_ORDER = [
     "idle",
@@ -143,7 +194,12 @@ def _apply_keep_indices(clip_dir: Path, frames: list[Path], keep: list[int]) -> 
     return sorted(clip_dir.glob("f_*.png"))
 
 
-def _render_raw_contact(clip_frames: dict[str, list[Path]], meta: dict, out_path: Path) -> None:
+def _render_raw_contact(
+    clip_frames: dict[str, list[Path]],
+    meta: dict,
+    out_path: Path,
+    title_label: str,
+) -> None:
     """Render a 5-frame contact sheet across all extracted clips for visual QC."""
     names = [c for c in CLIPS_ORDER if c in clip_frames]
     if not names:
@@ -162,7 +218,7 @@ def _render_raw_contact(clip_frames: dict[str, list[Path]], meta: dict, out_path
     f_sub = _load_font(14)
     draw.text(
         (pad_x, 12),
-        f"Stage 3 British Shorthair Raw Extract Contact Sheet ({len(names)}/{len(CLIPS_ORDER)} clips)",
+        f"{title_label} Raw Extract Contact Sheet ({len(names)}/{len(CLIPS_ORDER)} clips)",
         fill=(240, 243, 248),
         font=f_title,
     )
@@ -187,15 +243,83 @@ def _render_raw_contact(clip_frames: dict[str, list[Path]], meta: dict, out_path
     canvas.save(out_path)
 
 
-def extract_stage3(fps: int, trim_transitions: bool) -> Path:
+def resolve_stage_profile(
+    pet_id: str,
+    stage_dir: Path | None = None,
+    display_name: str | None = None,
+) -> tuple[Path, str, dict[str, int]]:
+    prof = CAT_PROFILES.get(pet_id, {})
+    resolved_dir = stage_dir or prof.get("stage_dir") or (ROOT / "build" / "cats_v1" / f"stage4_{pet_id}")
+    resolved_name = display_name or str(prof.get("display_name") or pet_id)
+    resolved_weights = dict(prof.get("weights") or DEFAULT_WEIGHTS)
+    return Path(resolved_dir), resolved_name, resolved_weights
+
+
+def write_prompts_stage(pet_id: str, stage_dir: Path) -> Path:
+    """Validate Stage 2 S/W/Z pose anchors and write Veo 3.1 Lite flow_prompts.json."""
+    pose_dir = STAGE2_ROOT / pet_id
+    if not pose_dir.is_dir():
+        raise FileNotFoundError(f"Stage 2 directory missing for '{pet_id}': {pose_dir}")
+
+    pose_paths: dict[str, Path] = {}
+    for pose in ("S", "W", "Z"):
+        aligned = pose_dir / f"{pose}_aligned.png"
+        plain = pose_dir / f"{pose}.png"
+        chosen = aligned if aligned.is_file() else plain
+        if not chosen.is_file():
+            raise FileNotFoundError(f"Missing Stage 2 pose '{pose}' for '{pet_id}' in {pose_dir}")
+        pose_paths[pose] = chosen
+
+    prof = CAT_PROFILES.get(pet_id, {})
+    subject = str(prof.get("subject") or f"{pet_id} cat")
+    _, display_name, weights = resolve_stage_profile(pet_id, stage_dir=stage_dir)
+
+    clips_spec: list[dict] = []
+    for cname in CLIPS_ORDER:
+        s_pose, e_pose = CLIP_POSES[cname]
+        start_img = pose_paths[s_pose]
+        end_img = pose_paths[e_pose]
+        prompt = f"Photorealistic {subject}, {CLIP_PROMPT_ACTIONS[cname]}. {PROMPT_TAIL}"
+        clips_spec.append(
+            {
+                "name": cname,
+                "start_pose": s_pose,
+                "end_pose": e_pose,
+                "start_image": str(start_img.relative_to(ROOT)).replace("\\", "/"),
+                "end_image": str(end_img.relative_to(ROOT)).replace("\\", "/"),
+                "trim_transitions": cname in TRANSITION_CLIPS,
+                "duration_secs": 8,
+                "aspect_ratio": "16:9",
+                "resolution": "720p",
+                "model": "Veo 3.1 - Lite",
+                "prompt": prompt,
+            }
+        )
+
+    payload = {
+        "pet_id": pet_id,
+        "display_name": display_name,
+        "weights": weights,
+        "pose_anchors": {k: str(v.relative_to(ROOT)).replace("\\", "/") for k, v in pose_paths.items()},
+        "clips": clips_spec,
+    }
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    out_path = stage_dir / "flow_prompts.json"
+    out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"STAGE_PROMPTS_OK  pet={pet_id} clips={len(clips_spec)} out={out_path}")
+    return out_path
+
+
+def extract_stage3(fps: int, trim_transitions: bool, stage_dir: Path, title_label: str = "Stage 3") -> Path:
     """Decode raw MP4s to frames_raw/, trim transition holds, pack frames_in.zip, and render raw_contact.png."""
-    frames_root = STAGE3_DIR / "frames_raw"
+    raw_dir = stage_dir / "raw_videos"
+    frames_root = stage_dir / "frames_raw"
     frames_root.mkdir(parents=True, exist_ok=True)
     clip_frames: dict[str, list[Path]] = {}
     meta: dict = {"fps": fps, "trim_transitions": trim_transitions, "clips": {}}
 
     for cname in CLIPS_ORDER:
-        mp4 = RAW_DIR / f"{cname}.mp4"
+        mp4 = raw_dir / f"{cname}.mp4"
         if not mp4.is_file():
             continue
         c_dir = frames_root / cname
@@ -226,32 +350,39 @@ def extract_stage3(fps: int, trim_transitions: bool) -> Path:
         )
 
     if not clip_frames:
-        raise RuntimeError(f"No matching MP4 clips found in {RAW_DIR}")
+        raise RuntimeError(f"No matching MP4 clips found in {raw_dir}")
 
-    meta_path = STAGE3_DIR / "extract_meta.json"
+    meta_path = stage_dir / "extract_meta.json"
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    zip_path = STAGE3_DIR / "frames_in.zip"
+    zip_path = stage_dir / "frames_in.zip"
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
         for cname, flist in clip_frames.items():
             for fp in flist:
                 zf.write(fp, arcname=f"{cname}/{fp.name}")
 
-    mp4_zip_path = STAGE3_DIR / "clips_mp4.zip"
+    mp4_zip_path = stage_dir / "clips_mp4.zip"
     with zipfile.ZipFile(mp4_zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
         zf.write(meta_path, arcname="extract_meta.json")
         for cname in clip_frames:
-            mp4 = RAW_DIR / f"{cname}.mp4"
+            mp4 = raw_dir / f"{cname}.mp4"
             if mp4.is_file():
                 zf.write(mp4, arcname=f"{cname}.mp4")
 
-    contact_path = STAGE3_DIR / "raw_contact.png"
-    _render_raw_contact(clip_frames, meta, contact_path)
+    contact_path = stage_dir / "raw_contact.png"
+    _render_raw_contact(clip_frames, meta, contact_path, title_label=title_label)
     print(f"STAGE3_EXTRACT_OK  clips={len(clip_frames)}/{len(CLIPS_ORDER)} zip={zip_path} mp4_zip={mp4_zip_path} contact={contact_path}")
     return zip_path
 
 
-def package_stage3(matted_zip: Path, pet_id: str, display_name: str, fps: int) -> Path:
+def package_stage3(
+    matted_zip: Path,
+    pet_id: str,
+    display_name: str,
+    fps: int,
+    stage_dir: Path,
+    weights: dict[str, int] | None = None,
+) -> Path:
     """Unpack matted PNG frames into build/laypaw_win/assets/pets/<pet_id> with rig, clips.json, and profile.json."""
     if pet_id == "my_cat":
         raise ValueError("Refusing to overwrite user reference pet 'my_cat'")
@@ -259,7 +390,8 @@ def package_stage3(matted_zip: Path, pet_id: str, display_name: str, fps: int) -
         raise FileNotFoundError(f"Matted zip not found: {matted_zip}")
 
     pet_dir = ASSETS_PETS_ROOT / pet_id
-    idle_tmp = STAGE3_DIR / f"_{pet_id}_idle_ref.png"
+    idle_tmp = stage_dir / f"_{pet_id}_idle_ref.png"
+    idle_tmp.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(matted_zip, "r") as zf:
         if "idle/f_000.png" not in zf.namelist():
             raise RuntimeError(f"Missing required clip frame 'idle/f_000.png' in {matted_zip}")
@@ -314,7 +446,7 @@ def package_stage3(matted_zip: Path, pet_id: str, display_name: str, fps: int) -
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(zf.read(info.filename))
 
-    billing_path = STAGE3_DIR / "matte_billing.json"
+    billing_path = stage_dir / "matte_billing.json"
     if billing_path.is_file():
         billing = json.loads(billing_path.read_text(encoding="utf-8"))
         groups = billing.get("matte_meta", {}).get("groups", {})
@@ -355,16 +487,8 @@ def package_stage3(matted_zip: Path, pet_id: str, display_name: str, fps: int) -
 
     (pet_dir / "clips.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    weights = {
-        "idle": 3,
-        "walk": 2,
-        "yawn": 5,
-        "blink": 2,
-        "groom": 2,
-        "look": 2,
-        "sleep": 1,
-    }
-    profile = {"pet_id": pet_id, "display_name": display_name, "weights": weights}
+    final_weights = dict(weights or resolve_stage_profile(pet_id)[2])
+    profile = {"pet_id": pet_id, "display_name": display_name, "weights": final_weights}
     (pet_dir / "profile.json").write_text(json.dumps(profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"STAGE3_PACKAGE_OK  pet={pet_id} dir={pet_dir} clips={sorted(present)}")
     return pet_dir
@@ -425,14 +549,14 @@ def _bgra_raw_to_mp4(bgra_path: Path, out_mp4: Path, width: int = 768, height: i
     writer.close()
 
 
-def export_review_stage3(pet_id: str, fps: int, size: int) -> Path:
+def export_review_stage3(pet_id: str, fps: int, size: int, stage_dir: Path, display_name: str) -> Path:
     """Export 1x/0.25x dark/light MP4s, compute QA metrics, render 2-min autonomous demo, and build review HTML."""
     pet_dir = ASSETS_PETS_ROOT / pet_id
     clips_dir = pet_dir / "clips"
     if not clips_dir.is_dir():
         raise FileNotFoundError(f"Clips directory missing: {clips_dir}")
 
-    rev_dir = STAGE3_DIR / "review_videos"
+    rev_dir = stage_dir / "review_videos"
     rev_dir.mkdir(parents=True, exist_ok=True)
 
     qa_clips: dict[str, dict] = {}
@@ -501,7 +625,7 @@ def export_review_stage3(pet_id: str, fps: int, size: int) -> Path:
     exe = ROOT / "apps" / "laypaw_win" / "target" / "release" / "laypaw.exe"
     if not exe.is_file():
         raise FileNotFoundError(f"Release binary missing: {exe} (run cargo build --release first)")
-    bgra_tmp = STAGE3_DIR / "autonomous_2min.bgra"
+    bgra_tmp = stage_dir / "autonomous_2min.bgra"
     proc = subprocess.run(
         [str(exe), "--pet", pet_id, "--export-clip-demo", str(bgra_tmp)],
         cwd=str(ROOT),
@@ -518,18 +642,20 @@ def export_review_stage3(pet_id: str, fps: int, size: int) -> Path:
         bgra_tmp.unlink()
     except OSError:
         pass
-    qa["autonomous_2min_mp4"] = str(demo_mp4.relative_to(STAGE3_DIR))
+    qa["autonomous_2min_mp4"] = str(demo_mp4.relative_to(stage_dir))
 
-    qa_path = STAGE3_DIR / "qa_report.json"
+    qa_path = stage_dir / "qa_report.json"
     qa_path.write_text(json.dumps(qa, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    _write_review_html(qa, STAGE3_DIR / "review" / "index.html")
+    _write_review_html(qa, stage_dir / "review" / "index.html", display_name=display_name)
     print(f"STAGE3_REVIEW_OK  clips={len(qa_clips)} demo={demo_mp4} qa={qa_path}")
-    return STAGE3_DIR / "review" / "index.html"
+    return stage_dir / "review" / "index.html"
 
 
-def _write_review_html(qa: dict, html_path: Path) -> None:
+def _write_review_html(qa: dict, html_path: Path, display_name: str) -> None:
     html_path.parent.mkdir(parents=True, exist_ok=True)
+    pet_id = str(qa.get("pet_id", ""))
+    safe_title = html.escape(f"{display_name}（{pet_id}）")
     rows = []
     for cname, info in qa["clips"].items():
         s_p, e_p = CLIP_POSES[cname]
@@ -547,7 +673,7 @@ def _write_review_html(qa: dict, html_path: Path) -> None:
             f'<div class="vid-grid">{"".join(cells)}</div></div>'
         )
     doc = f"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>LayPaw Stage 3 - 英短蓝猫动作验收</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>LayPaw 动作验收 - {html.escape(display_name)}</title>
 <style>
 body{{font-family:system-ui,-apple-system,sans-serif;background:#15181e;color:#e7ecf2;margin:24px;}}
 .summary,.clip-card{{background:#1e222b;border:1px solid #2e3442;border-radius:10px;padding:16px;margin-bottom:18px;}}
@@ -555,7 +681,7 @@ body{{font-family:system-ui,-apple-system,sans-serif;background:#15181e;color:#e
 .vid-box{{display:flex;flex-direction:column;gap:4px;font-size:12px;color:#aeb7c4;}}
 video{{border-radius:6px;background:#111;}}
 </style></head><body>
-<h1>Stage 3 验收：英短蓝猫（british_blue）</h1>
+<h1>动作验收：{safe_title}</h1>
 <div class="summary">
   <p>全局外圈残余 Alpha 最大值: <b>{qa["global_max_border_alpha"]}</b> |
      所有动作脚底地面线波动: <b>{qa["ground_y_spread_px"]} px</b> |
@@ -570,34 +696,58 @@ video{{border-radius:6px;background:#111;}}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build and verify LayPaw Stage 3 British Shorthair clip pack.")
+    parser = argparse.ArgumentParser(description="Build and verify LayPaw Stage 3 & Stage 4 cat clip packs.")
+    parser.add_argument("--write-prompts", action="store_true", help="Validate Stage 2 S/W/Z anchors and write flow_prompts.json.")
     parser.add_argument("--extract", action="store_true", help="Decode raw MP4s, trim transition holds, zip frames_in.zip.")
     parser.add_argument("--package", action="store_true", help="Unpack matted zip and build laypaw_win pet pack.")
     parser.add_argument("--export-review", action="store_true", help="Export dark/light 1x/0.25x MP4s and 2-min demo.")
     parser.add_argument("--all", action="store_true", help="Run extract -> package -> export-review sequentially.")
     parser.add_argument("--fps", type=int, default=12, help="Target clip fps (default 12).")
     parser.add_argument("--no-trim-transitions", action="store_true", help="Keep full raw frames for transition clips.")
-    parser.add_argument("--matted-zip", type=Path, default=STAGE3_DIR / "frames_matted.zip", help="Matted PNG zip path.")
+    parser.add_argument("--stage-dir", type=Path, default=None, help="Working stage directory (defaults by --pet-id).")
+    parser.add_argument("--matted-zip", type=Path, default=None, help="Matted PNG zip path (defaults to <stage-dir>/frames_matted.zip).")
     parser.add_argument("--pet-id", type=str, default="british_blue", help="Target pet folder id.")
-    parser.add_argument("--display-name", type=str, default="英短蓝猫", help="Tray display name.")
+    parser.add_argument("--display-name", type=str, default=None, help="Tray display name (defaults by --pet-id).")
     parser.add_argument("--review-size", type=int, default=384, help="Review video canvas size.")
     args = parser.parse_args()
 
-    if not (args.extract or args.package or args.export_review or args.all):
+    if not (args.write_prompts or args.extract or args.package or args.export_review or args.all):
         parser.print_help()
         return 2
 
+    stage_dir, display_name, weights = resolve_stage_profile(
+        pet_id=args.pet_id,
+        stage_dir=args.stage_dir,
+        display_name=args.display_name,
+    )
+    matted_zip = args.matted_zip or (stage_dir / "frames_matted.zip")
+
+    if args.write_prompts:
+        write_prompts_stage(pet_id=args.pet_id, stage_dir=stage_dir)
     if args.extract or args.all:
-        extract_stage3(fps=args.fps, trim_transitions=not args.no_trim_transitions)
+        extract_stage3(
+            fps=args.fps,
+            trim_transitions=not args.no_trim_transitions,
+            stage_dir=stage_dir,
+            title_label=f"{display_name} ({args.pet_id})",
+        )
     if args.package or args.all:
         package_stage3(
-            matted_zip=args.matted_zip,
+            matted_zip=matted_zip,
             pet_id=args.pet_id,
-            display_name=args.display_name,
+            display_name=display_name,
             fps=args.fps,
+            stage_dir=stage_dir,
+            weights=weights,
         )
     if args.export_review or args.all:
-        export_review_stage3(pet_id=args.pet_id, fps=args.fps, size=args.review_size)
+        export_review_stage3(
+            pet_id=args.pet_id,
+            fps=args.fps,
+            size=args.review_size,
+            stage_dir=stage_dir,
+            display_name=display_name,
+        )
     return 0
 
 
