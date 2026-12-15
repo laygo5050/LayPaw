@@ -47,6 +47,24 @@ def test_motion_aware_temporal_smoothing() -> None:
     # Moving foreground in f1 must remain full 255 (NOT dimmed to 70% = 179)
     assert int(smoothed[1][9, 5]) == 255, f"moving foreground attenuated: {smoothed[1][9, 5]}"
 
+    # Non-circular smoothing for transition clips must NOT bleed end frame into start frame
+    t0 = np.zeros((16, 16), dtype=np.uint8)
+    t1 = np.zeros((16, 16), dtype=np.uint8)
+    t2 = np.zeros((16, 16), dtype=np.uint8)
+    t0[2:6, 2:6] = 200
+    t1[2:6, 2:6] = 204
+    t2[2:6, 2:6] = 208
+    # Only ends differ by <= 24 if wrapped, so set slight difference on static patch at f0=200 vs f2=220 (diff=20 < 24)
+    # Without clamping (circular=True), f0 would blend with f2=220; with circular=False, f0 clamps prev=f0=200.
+    t2[2:6, 2:6] = 220
+    # Keep t1 close to t0 only at (0,0) -> diff(t0, t1)=4 < 24; diff(t0, t2)=20 < 24
+    non_circ = _temporal_smooth_alphas([t0, t1, t2], circular=False)
+    circ = _temporal_smooth_alphas([t0, t1, t2], circular=True)
+    # circular=False: 0.15*200 + 0.70*200 + 0.15*204 = 200.6 -> 201
+    assert int(non_circ[0][3, 3]) == 201, f"expected clamped 201, got {non_circ[0][3, 3]}"
+    # circular=True: 0.15*220 + 0.70*200 + 0.15*204 = 203.6 -> 204
+    assert int(circ[0][3, 3]) == 204, f"expected wrapped 204, got {circ[0][3, 3]}"
+
 
 def test_unified_group_scale_and_ground_alignment() -> None:
     w0, h0 = 1280, 720
@@ -58,10 +76,15 @@ def test_unified_group_scale_and_ground_alignment() -> None:
     walk_alpha = np.zeros((h0, w0), dtype=np.uint8)
     walk_alpha[400:650, 490:790] = 255
 
+    # Sleep group: loaf bounding box (shortest height ~180, width ~320), same ground baseline y=650
+    sleep_alpha = np.zeros((h0, w0), dtype=np.uint8)
+    sleep_alpha[470:650, 480:800] = 255
+
     all_clips = {
-        "idle_breathe": [(Path("sit_0.png"), sit_alpha)],
-        "play_pounce": [(Path("pounce_0.png"), sit_alpha)],
-        "walk_cycle": [(Path("walk_0.png"), walk_alpha)],
+        "idle": [(Path("sit_0.png"), sit_alpha)],
+        "yawn": [(Path("yawn_0.png"), sit_alpha)],
+        "walk": [(Path("walk_0.png"), walk_alpha)],
+        "sleep": [(Path("sleep_0.png"), sleep_alpha)],
     }
 
     out_size = 384
@@ -69,16 +92,31 @@ def test_unified_group_scale_and_ground_alignment() -> None:
 
     sit_meta = group_meta["sit"]
     walk_meta = group_meta["walk"]
-    assert sit_meta["raw_scale"] < walk_meta["raw_scale"], "walk box should have larger raw_scale"
-    assert sit_meta["scale"] == walk_meta["scale"] == round(unified_scale, 6)
+    sleep_meta = group_meta["sleep"]
+    assert sit_meta["raw_scale"] < min(walk_meta["raw_scale"], sleep_meta["raw_scale"])
+    assert sit_meta["scale"] == walk_meta["scale"] == sleep_meta["scale"] == round(unified_scale, 6)
 
-    # Verify both groups fit inside usable out_size - 24 and share identical ground baseline out_size - 12
-    for name in ("sit", "walk"):
+    # Verify all 3 groups fit inside usable out_size - 24 and share identical ground baseline out_size - 12
+    for name in ("sit", "walk", "sleep"):
         px, py, dw, dh = group_meta[name]["paste"]
         assert dw <= out_size - 24 and dh <= out_size - 24
         assert py + dh == out_size - 12
         assert px >= 12
-    assert layouts["play_pounce"][1] != layouts["walk_cycle"][1]
+    assert layouts["yawn"][1] != layouts["walk"][1]
+    assert layouts["sleep"][1] != layouts["yawn"][1]
+
+    # When sit has a lower transient paw (y=690) than walk (y=650), walk must shift up so source y=650 maps to same dest y
+    sit_lower = np.zeros((h0, w0), dtype=np.uint8)
+    sit_lower[150:690, 490:790] = 255
+    _, g_meta2, u_scale2 = _compute_group_layouts(
+        {"idle": [(Path("s.png"), sit_lower)], "walk": [(Path("w.png"), walk_alpha)]},
+        w0,
+        h0,
+        out_size,
+    )
+    sit_y650 = g_meta2["sit"]["paste"][1] + (650 - g_meta2["sit"]["crop"][1]) * u_scale2
+    walk_y650 = g_meta2["walk"]["paste"][1] + (650 - g_meta2["walk"]["crop"][1]) * u_scale2
+    assert abs(sit_y650 - walk_y650) <= 1.0, f"ground mismatch across groups: {sit_y650} vs {walk_y650}"
 
 
 def test_slowmo_compare_export_synthetic() -> None:

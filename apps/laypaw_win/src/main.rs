@@ -146,8 +146,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let is_cli = has_flag(&args, "--timer-test")
         || has_flag(&args, "--export-life")
+        || has_flag(&args, "--export-clip-demo")
         || has_flag(&args, "--export-preview")
         || has_flag(&args, "--benchmark")
+        || has_flag(&args, "--idle-perf-test")
         || has_flag(&args, "--smoke-test");
     if is_cli {
         win32::attach_parent_console();
@@ -195,6 +197,8 @@ fn main() {
         win32::test_timer(assets_root, pack, cfg, cfg_path)
     } else if let Some(path) = parse_flag_value(&args, "--export-life") {
         demo::render(&pack, &PathBuf::from(path))
+    } else if let Some(path) = parse_flag_value(&args, "--export-clip-demo") {
+        clips::export_clip_demo(&pack, &PathBuf::from(path))
     } else if let Some(out_dir) = parse_flag_value(&args, "--export-preview") {
         run_export_preview(&pack, &PathBuf::from(out_dir))
     } else if has_flag(&args, "--benchmark") {
@@ -203,6 +207,12 @@ fn main() {
             .unwrap_or(2.5)
             .clamp(0.5, 15.0);
         run_benchmark(&pack, secs)
+    } else if has_flag(&args, "--idle-perf-test") {
+        let secs = parse_flag_value(&args, "--idle-perf-test")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(600.0)
+            .clamp(0.5, 3600.0);
+        win32::run_idle_perf_test(assets_root, pack, cfg, cfg_path, secs)
     } else if has_flag(&args, "--smoke-test") {
         win32::run_smoke_test(assets_root, pack, cfg, cfg_path)
     } else {

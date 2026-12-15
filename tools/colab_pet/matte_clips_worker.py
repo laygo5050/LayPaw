@@ -6,6 +6,7 @@ import argparse
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -78,7 +79,10 @@ def _decontaminate_and_pack(rgb_arr, alpha_u8, bg_rgb: tuple[float, float, float
     return Image.fromarray(rgba, mode="RGBA")
 
 
-def _temporal_smooth_alphas(raw_alphas: list) -> list:
+TRANSITION_CLIPS = {"stand_up", "sit_down", "lie_down", "wake"}
+
+
+def _temporal_smooth_alphas(raw_alphas: list, circular: bool = True) -> list:
     import numpy as np
 
     n = len(raw_alphas)
@@ -86,9 +90,11 @@ def _temporal_smooth_alphas(raw_alphas: list) -> list:
         return []
     smooth_alphas: list[np.ndarray] = []
     for idx in range(n):
-        a_prev = raw_alphas[(idx - 1) % n].astype(np.float32)
+        prev_idx = (idx - 1) % n if circular else max(0, idx - 1)
+        next_idx = (idx + 1) % n if circular else min(n - 1, idx + 1)
+        a_prev = raw_alphas[prev_idx].astype(np.float32)
         a_cur = raw_alphas[idx].astype(np.float32)
-        a_next = raw_alphas[(idx + 1) % n].astype(np.float32)
+        a_next = raw_alphas[next_idx].astype(np.float32)
         still = (np.abs(a_prev - a_cur) < 24.0) & (np.abs(a_next - a_cur) < 24.0)
         blended = 0.15 * a_prev + 0.70 * a_cur + 0.15 * a_next
         sm = np.clip(np.where(still, blended, a_cur) + 0.5, 0.0, 255.0).astype(np.uint8)
@@ -135,11 +141,12 @@ def _compute_group_layouts(
     out_size: int,
 ) -> tuple[dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]], dict[str, dict], float]:
     walk_names = [c for c in all_clips if "walk" in c]
-    sit_names = [c for c in all_clips if "walk" not in c]
+    sleep_names = [c for c in all_clips if c == "sleep" or c.startswith("sleep_")]
+    sit_names = [c for c in all_clips if c not in walk_names and c not in sleep_names]
     usable = float(out_size - 24)
 
     pending: list[tuple[str, list[str], tuple[int, int, int, int], float]] = []
-    for gname, names in (("sit", sit_names), ("walk", walk_names)):
+    for gname, names in (("sit", sit_names), ("walk", walk_names), ("sleep", sleep_names)):
         if not names:
             continue
         crop_box = _compute_group_crop(all_clips, names, w0, h0)
@@ -152,6 +159,8 @@ def _compute_group_layouts(
         raise RuntimeError("No non-empty clip groups to layout")
 
     unified_scale = min(item[3] for item in pending)
+    global_cy1 = max(item[2][3] for item in pending)
+    global_cx_mid = 0.5 * (min(item[2][0] for item in pending) + max(item[2][2] for item in pending))
     layouts: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = {}
     group_meta: dict[str, dict] = {}
     for gname, names, crop_box, raw_scale in pending:
@@ -159,8 +168,17 @@ def _compute_group_layouts(
         crop_h = crop_box[3] - crop_box[1]
         dst_w = max(2, int(round(crop_w * unified_scale)))
         dst_h = max(2, int(round(crop_h * unified_scale)))
-        paste_x = (out_size - dst_w) // 2
-        paste_y = (out_size - 12) - dst_h
+        paste_x = max(
+            12,
+            min(
+                out_size - 12 - dst_w,
+                int(round(out_size / 2.0 + (crop_box[0] - global_cx_mid) * unified_scale)),
+            ),
+        )
+        paste_y = max(
+            12,
+            (out_size - 12) - dst_h - int(round((global_cy1 - crop_box[3]) * unified_scale)),
+        )
         paste_rect = (paste_x, paste_y, dst_w, dst_h)
         for cname in names:
             layouts[cname] = (crop_box, paste_rect)
@@ -178,6 +196,53 @@ def _compute_group_layouts(
     return layouts, group_meta, unified_scale
 
 
+def _maybe_decode_mp4_bundle(work_in: Path) -> None:
+    meta_file = work_in / "extract_meta.json"
+    mp4s = sorted(work_in.glob("*.mp4"))
+    if not meta_file.is_file() or not mp4s:
+        return
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    fps = int(meta.get("fps", 12))
+    clips_meta = meta.get("clips", {})
+    raw_tmp = work_in / "_mp4_raw_tmp"
+    for mp4 in mp4s:
+        cname = mp4.stem
+        if raw_tmp.exists():
+            shutil.rmtree(raw_tmp)
+        raw_tmp.mkdir(parents=True, exist_ok=True)
+        subprocess.check_call(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(mp4),
+                "-vf",
+                f"fps={fps}",
+                "-start_number",
+                "0",
+                str(raw_tmp / "f_%03d.png"),
+            ]
+        )
+        raw_list = sorted(raw_tmp.glob("f_*.png"))
+        keep = clips_meta.get(cname, {}).get("keep_indices")
+        if keep is None:
+            keep = list(range(len(raw_list)))
+        else:
+            keep = [i for i in keep if 0 <= i < len(raw_list)]
+        clip_dir = work_in / cname
+        if clip_dir.exists():
+            shutil.rmtree(clip_dir)
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        for out_idx, src_idx in enumerate(keep):
+            shutil.copy2(raw_list[src_idx], clip_dir / f"f_{out_idx:03d}.png")
+        print(f"[matte_worker] Decoded {cname}: {len(keep)} frames", flush=True)
+    if raw_tmp.exists():
+        shutil.rmtree(raw_tmp)
+
+
 def run_batch_matte(input_zip: Path, out_zip: Path, meta_path: Path, out_size: int = 320, batch_size: int = 2) -> None:
     _ensure_deps()
     os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
@@ -191,11 +256,16 @@ def run_batch_matte(input_zip: Path, out_zip: Path, meta_path: Path, out_size: i
     t0 = time.time()
     work_in = Path("/tmp/laypaw_rgb_in")
     work_out = Path("/tmp/laypaw_matted_out")
+    if work_in.exists():
+        shutil.rmtree(work_in)
+    if work_out.exists():
+        shutil.rmtree(work_out)
     work_in.mkdir(parents=True, exist_ok=True)
     work_out.mkdir(parents=True, exist_ok=True)
 
     with zipfile.ZipFile(input_zip, "r") as zf:
         zf.extractall(work_in)
+    _maybe_decode_mp4_bundle(work_in)
 
     clip_dirs = sorted([d for d in work_in.iterdir() if d.is_dir()])
     if not clip_dirs:
@@ -256,8 +326,9 @@ def run_batch_matte(input_zip: Path, out_zip: Path, meta_path: Path, out_size: i
             if (i + len(batch_paths)) % 24 == 0 or (i + len(batch_paths)) == len(paths):
                 print(f"[matte_worker] {cdir.name}: {i + len(batch_paths)}/{len(paths)}", flush=True)
 
-        # Motion-aware circular 3-frame temporal alpha smoothing (Start == End seamless loop)
-        smooth_alphas = _temporal_smooth_alphas(raw_alphas)
+        # Motion-aware 3-frame temporal alpha smoothing (circular for loops, clamped for transitions)
+        is_transition = cdir.name in TRANSITION_CLIPS
+        smooth_alphas = _temporal_smooth_alphas(raw_alphas, circular=not is_transition)
 
         all_clips[cdir.name] = list(zip(paths, smooth_alphas))
 

@@ -21,6 +21,7 @@ pub struct AppConfig {
     pub paused: bool,
     pub autonomous: bool,
     pub active_pet: String,
+    pub idle_sleep_secs: u32,
 }
 
 impl Default for AppConfig {
@@ -34,6 +35,7 @@ impl Default for AppConfig {
             paused: false,
             autonomous: true,
             active_pet: "juzi".to_string(),
+            idle_sleep_secs: 180,
         }
     }
 }
@@ -79,14 +81,24 @@ impl AppConfig {
                 cfg.active_pet = pet;
             }
         }
+        if let Some(idle_s) = parse_u32(json, "idle_sleep_secs") {
+            cfg.idle_sleep_secs = idle_s.clamp(10, 86400);
+        }
         cfg
     }
 
     pub fn to_json_string(&self) -> String {
         let safe_pet = self.active_pet.replace('"', "");
         format!(
-            "{{\n  \"x\": {},\n  \"y\": {},\n  \"size_px\": {},\n  \"always_on_top\": {},\n  \"paused\": {},\n  \"autonomous\": {},\n  \"active_pet\": \"{}\"\n}}\n",
-            self.x, self.y, self.size_px, self.always_on_top, self.paused, self.autonomous,safe_pet
+            "{{\n  \"x\": {},\n  \"y\": {},\n  \"size_px\": {},\n  \"always_on_top\": {},\n  \"paused\": {},\n  \"autonomous\": {},\n  \"active_pet\": \"{}\",\n  \"idle_sleep_secs\": {}\n}}\n",
+            self.x,
+            self.y,
+            self.size_px,
+            self.always_on_top,
+            self.paused,
+            self.autonomous,
+            safe_pet,
+            self.idle_sleep_secs
         )
     }
 
@@ -151,6 +163,10 @@ fn parse_i32(json: &str, key: &str) -> Option<i32> {
     find_val(json, key)?.parse::<i32>().ok()
 }
 
+fn parse_u32(json: &str, key: &str) -> Option<u32> {
+    find_val(json, key)?.parse::<u32>().ok()
+}
+
 fn parse_bool(json: &str, key: &str) -> Option<bool> {
     match find_val(json, key)? {
         "true" => Some(true),
@@ -189,9 +205,13 @@ mod tests {
             paused: true,
             autonomous: false,
             active_pet: "calico_cat".to_string(),
+            idle_sleep_secs: 240,
         };
         let parsed = AppConfig::from_json_str(&cfg.to_json_string());
         assert_eq!(parsed, cfg);
+
+        let clamped = AppConfig::from_json_str(r#"{"idle_sleep_secs":2}"#);
+        assert_eq!(clamped.idle_sleep_secs, 10);
 
         let neg_work = WorkRect {
             left: -1920,

@@ -31,34 +31,46 @@ def _run_gdrive(args: list[str], expect_json: bool = True) -> object:
     cmd.extend(args)
     for attempt in range(len(_RATE_LIMIT_DELAYS) + 1):
         time.sleep(0.3)
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
-        if proc.returncode == 0:
-            out = proc.stdout.strip()
-            if not expect_json:
-                return out
-            if not out:
-                return []
-            return json.loads(out)
-        err = (proc.stderr or proc.stdout or "").strip()
-        is_transient = any(
-            token in err
-            for token in (
-                "RATE_LIMIT_EXCEEDED",
-                "rateLimitExceeded",
-                "Quota exceeded",
-                "Error 429",
-                "response code 500",
-                "response code 502",
-                "response code 503",
-                "wsarecv",
-                "forcibly closed",
-                "connection reset",
-                "unexpected EOF",
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=180,
+                check=False,
             )
-        )
+            if proc.returncode == 0:
+                out = proc.stdout.strip()
+                if not expect_json:
+                    return out
+                if not out:
+                    return []
+                return json.loads(out)
+            err = (proc.stderr or proc.stdout or "").strip()
+            is_transient = any(
+                token in err
+                for token in (
+                    "RATE_LIMIT_EXCEEDED",
+                    "rateLimitExceeded",
+                    "Quota exceeded",
+                    "Error 429",
+                    "response code 500",
+                    "response code 502",
+                    "response code 503",
+                    "wsarecv",
+                    "forcibly closed",
+                    "connection reset",
+                    "unexpected EOF",
+                )
+            )
+        except subprocess.TimeoutExpired:
+            err = "gdrive command timed out (180s)"
+            is_transient = True
         if is_transient and attempt < len(_RATE_LIMIT_DELAYS):
             wait_s = _RATE_LIMIT_DELAYS[attempt]
-            print(f"RETRY  transient error on {' '.join(args[:2])}, waiting {wait_s}s...")
+            print(f"RETRY  transient error on {' '.join(args[:2])}: {err[:120]}, waiting {wait_s}s...", flush=True)
             time.sleep(wait_s)
             continue
         raise RuntimeError(f"gdrive command failed ({' '.join(args)}): {err}")
@@ -216,6 +228,70 @@ def sync_stage1() -> None:
     print(f"GDRIVE_STAGE1_OK  total_files={total_files} total_mb={total_bytes / (1024 * 1024):.2f}")
 
 
+def sync_stage23() -> None:
+    cats_build = ROOT / "build" / "cats_v1"
+    bundles_dir = cats_build / "bundles"
+    stage2_dir = cats_build / "stage2"
+    stage3_dir = cats_build / "stage3_british"
+    pet_pack_dir = ROOT / "build" / "laypaw_win" / "assets" / "pets" / "british_blue"
+
+    assets_root_id = ensure_folder(DRIVE_ROOT_NAME)
+    cats_v1_id = ensure_folder("cats_v1", assets_root_id)
+    stage2_id = ensure_folder("stage2", cats_v1_id)
+    stage3_id = ensure_folder("stage3_british", cats_v1_id)
+
+    total_bytes = 0
+    total_files = 0
+
+    if stage2_dir.is_dir():
+        s2_bundle = pack_tree_bundle(bundles_dir / "cats_v1_stage2_complete.zip", [(stage2_dir, "stage2")])
+        s2_files = [
+            stage2_dir / "review" / "compare_british_blue.png",
+            stage2_dir / "review" / "compare_ragdoll.png",
+            stage2_dir / "review" / "compare_orange_tabby.png",
+            s2_bundle,
+        ]
+        _, _, b2 = sync_flat_files(s2_files, stage2_id, "cats_v1/stage2")
+        total_bytes += b2
+        total_files += sum(1 for p in s2_files if p.exists())
+
+    if stage3_dir.is_dir():
+        s3_raw_bundle = pack_tree_bundle(
+            bundles_dir / "stage3_british_raw_videos.zip",
+            [
+                (stage3_dir / "raw_videos", "raw_videos"),
+                (stage3_dir / "extract_meta.json", ""),
+            ],
+        )
+        s3_rev_bundle = pack_tree_bundle(
+            bundles_dir / "stage3_british_review_videos.zip",
+            [
+                (stage3_dir / "review_videos", "review_videos"),
+                (stage3_dir / "review", "review"),
+                (stage3_dir / "qa_report.json", ""),
+            ],
+        )
+        s3_files = [
+            stage3_dir / "raw_contact.png",
+            stage3_dir / "matted_contact.png",
+            stage3_dir / "qa_report.json",
+            stage3_dir / "matte_billing.json",
+            s3_raw_bundle,
+            s3_rev_bundle,
+        ]
+        if pet_pack_dir.is_dir():
+            s3_pack_bundle = pack_tree_bundle(
+                bundles_dir / "stage3_british_pet_pack.zip",
+                [(pet_pack_dir, "british_blue")],
+            )
+            s3_files.append(s3_pack_bundle)
+        _, _, b3 = sync_flat_files(s3_files, stage3_id, "cats_v1/stage3_british")
+        total_bytes += b3
+        total_files += sum(1 for p in s3_files if p.exists())
+
+    print(f"GDRIVE_STAGE23_OK  total_files={total_files} total_mb={total_bytes / (1024 * 1024):.2f}")
+
+
 def sync_local_dir(local_dir: Path, drive_rel_path: str) -> None:
     if not local_dir.is_dir():
         raise NotADirectoryError(f"Not a directory: {local_dir}")
@@ -242,6 +318,7 @@ def sync_local_dir(local_dir: Path, drive_rel_path: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sync LayPaw assets and models to Google Drive.")
     parser.add_argument("--stage1", action="store_true", help="Sync Stage 1 Round 1 & Round 2 assets.")
+    parser.add_argument("--stage23", action="store_true", help="Sync Stage 2 and Stage 3 British core bundles.")
     parser.add_argument(
         "--sync-dir",
         nargs=2,
@@ -250,12 +327,14 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not args.stage1 and not args.sync_dir:
+    if not args.stage1 and not args.stage23 and not args.sync_dir:
         parser.print_help()
         return 2
 
     if args.stage1:
         sync_stage1()
+    if args.stage23:
+        sync_stage23()
     if args.sync_dir:
         sync_local_dir(Path(args.sync_dir[0]).resolve(), args.sync_dir[1])
     return 0

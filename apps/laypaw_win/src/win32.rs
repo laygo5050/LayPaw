@@ -346,6 +346,20 @@ struct PROCESS_MEMORY_COUNTERS_EX {
     PrivateUsage: usize,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct LASTINPUTINFO {
+    cbSize: UINT,
+    dwTime: DWORD,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct FILETIME {
+    dwLowDateTime: DWORD,
+    dwHighDateTime: DWORD,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> ATOM;
@@ -435,6 +449,7 @@ extern "system" {
     fn DestroyIcon(hIcon: HICON) -> BOOL;
     fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: UINT) -> i32;
     fn SetProcessDpiAwarenessContext(value: isize) -> BOOL;
+    fn GetLastInputInfo(plii: *mut LASTINPUTINFO) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -480,6 +495,14 @@ extern "system" {
 extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
     fn GetCurrentProcess() -> HANDLE;
+    fn GetTickCount() -> DWORD;
+    fn GetProcessTimes(
+        hProcess: HANDLE,
+        lpCreationTime: *mut FILETIME,
+        lpExitTime: *mut FILETIME,
+        lpKernelTime: *mut FILETIME,
+        lpUserTime: *mut FILETIME,
+    ) -> BOOL;
     fn AttachConsole(dwProcessId: DWORD) -> BOOL;
     fn CreatePipe(
         hReadPipe: *mut HANDLE,
@@ -550,6 +573,43 @@ pub fn query_process_memory_mb() -> (f64, f64) {
             (ws, priv_mb)
         } else {
             (0.0, 0.0)
+        }
+    }
+}
+
+fn query_user_idle_secs() -> u32 {
+    unsafe {
+        let mut lii = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as DWORD,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut lii) != 0 {
+            GetTickCount().wrapping_sub(lii.dwTime) / 1000
+        } else {
+            0
+        }
+    }
+}
+
+fn query_process_cpu_100ns() -> u64 {
+    unsafe {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        if GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        ) != 0
+        {
+            let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
+            let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
+            k.saturating_add(u)
+        } else {
+            0
         }
     }
 }
@@ -922,6 +982,14 @@ struct TimerProbe {
     correct: bool,
     settled: bool,
 }
+struct IdlePerfProbe {
+    start: Instant,
+    target_secs: f32,
+    start_cpu_100ns: u64,
+    ticks: u32,
+    max_ws_mb: f64,
+    max_priv_mb: f64,
+}
 struct AppState {
     assets_root: PathBuf,
     pack: PetPack,
@@ -932,6 +1000,7 @@ struct AppState {
     cursor: Option<(i32, i32)>,
     menu_open: bool,
     probe: Option<TimerProbe>,
+    idle_perf: Option<IdlePerfProbe>,
     renderer: PetRenderer,
     dib: DibSurface,
     cfg: AppConfig,
@@ -1017,7 +1086,8 @@ impl AppState {
         self.sim.step(dt);
         if let Some(bank) = self.pack.clips.as_ref() {
             let area = monitor_work_area_at(self.cfg.x + size / 2, self.cfg.y + size / 2);
-            self.cfg.x = self.clip_player.step(
+            let user_idle_secs = query_user_idle_secs();
+            self.cfg.x = self.clip_player.step_with_idle(
                 bank,
                 dt,
                 self.cfg.autonomous && !self.lbutton_down,
@@ -1025,6 +1095,8 @@ impl AppState {
                 size,
                 area,
                 &self.sim,
+                user_idle_secs,
+                self.cfg.idle_sleep_secs,
             );
         }
         self.render_and_present(hwnd);
@@ -1607,6 +1679,14 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_TIMER => {
+            if wparam == TIMER_ANIM_ID {
+                if let Some(perf) = state.idle_perf.as_ref() {
+                    if perf.start.elapsed().as_secs_f32() >= perf.target_secs {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        return 0;
+                    }
+                }
+            }
             if wparam == TIMER_ANIM_ID && !state.session_locked {
                 let now = Instant::now();
                 let dt = (now - state.last_tick).as_secs_f32().min(0.125);
@@ -1625,6 +1705,17 @@ unsafe extern "system" fn wnd_proc(
                         test.settled = true;
                     }
                     if test.start.elapsed().as_secs_f32() >= 6.0 {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                }
+                if let Some(perf) = state.idle_perf.as_mut() {
+                    perf.ticks += 1;
+                    if perf.ticks % 24 == 0 || perf.ticks == 1 {
+                        let (ws, prv) = query_process_memory_mb();
+                        perf.max_ws_mb = perf.max_ws_mb.max(ws);
+                        perf.max_priv_mb = perf.max_priv_mb.max(prv);
+                    }
+                    if perf.start.elapsed().as_secs_f32() >= perf.target_secs {
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
                 }
@@ -1694,6 +1785,7 @@ fn create_pet_window(
     cfg_path: PathBuf,
     smoke_test: bool,
     test_clock: bool,
+    idle_perf_secs: Option<f32>,
 ) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1796,6 +1888,14 @@ fn create_pet_window(
                 correct: true,
                 settled: false,
             }),
+            idle_perf: idle_perf_secs.map(|target_secs| IdlePerfProbe {
+                start: Instant::now(),
+                target_secs,
+                start_cpu_100ns: query_process_cpu_100ns(),
+                ticks: 0,
+                max_ws_mb: 0.0,
+                max_priv_mb: 0.0,
+            }),
             renderer,
             dib,
             cfg,
@@ -1879,6 +1979,29 @@ fn create_pet_window(
                 return Err("Timer test failed".into());
             }
         }
+        if let Some(perf) = state.idle_perf {
+            let elapsed = perf.start.elapsed().as_secs_f64().max(0.001);
+            let cpu_secs =
+                query_process_cpu_100ns().saturating_sub(perf.start_cpu_100ns) as f64 / 10_000_000.0;
+            let cpu_1core_pct = 100.0 * cpu_secs / elapsed;
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get() as f64)
+                .unwrap_or(1.0);
+            let cpu_system_pct = cpu_1core_pct / cores;
+            let (ws_mb, priv_mb) = query_process_memory_mb();
+            println!(
+                "IDLE_PERF_TEST_OK pet={} elapsed_s={:.2} ticks={} cpu_1core_pct={:.3} cpu_system_pct={:.3} ws_mb={:.2} peak_ws_mb={:.2} priv_mb={:.2} peak_priv_mb={:.2}",
+                state.pack.pet_id,
+                elapsed,
+                perf.ticks,
+                cpu_1core_pct,
+                cpu_system_pct,
+                ws_mb,
+                perf.max_ws_mb.max(ws_mb),
+                priv_mb,
+                perf.max_priv_mb.max(priv_mb),
+            );
+        }
         Ok(())
     }
 }
@@ -1889,7 +2012,7 @@ pub fn run_desktop_app(
     cfg: AppConfig,
     cfg_path: PathBuf,
 ) -> Result<(), String> {
-    create_pet_window(assets_root, pack, cfg, cfg_path, false, false)
+    create_pet_window(assets_root, pack, cfg, cfg_path, false, false, None)
 }
 
 pub fn run_smoke_test(
@@ -1898,7 +2021,7 @@ pub fn run_smoke_test(
     cfg: AppConfig,
     cfg_path: PathBuf,
 ) -> Result<(), String> {
-    create_pet_window(assets_root, pack, cfg, cfg_path, true, false)
+    create_pet_window(assets_root, pack, cfg, cfg_path, true, false, None)
 }
 
 pub fn test_timer(
@@ -1907,5 +2030,17 @@ pub fn test_timer(
     cfg: AppConfig,
     path: PathBuf,
 ) -> Result<(), String> {
-    create_pet_window(root, pack, cfg, path, false, true)
+    create_pet_window(root, pack, cfg, path, false, true, None)
+}
+
+pub fn run_idle_perf_test(
+    root: PathBuf,
+    pack: PetPack,
+    mut cfg: AppConfig,
+    path: PathBuf,
+    secs: f32,
+) -> Result<(), String> {
+    cfg.paused = false;
+    cfg.autonomous = false;
+    create_pet_window(root, pack, cfg, path, false, false, Some(secs.clamp(0.5, 3600.0)))
 }

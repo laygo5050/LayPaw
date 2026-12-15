@@ -38,6 +38,107 @@ def _run(cmd: list[str], timeout: int = 120, check: bool = True) -> subprocess.C
     return proc
 
 
+def _run_retry(cmd: list[str], timeout: int = 180, attempts: int = 3, backoff_s: float = 3.0) -> subprocess.CompletedProcess[str]:
+    last_exc: Exception | None = None
+    for idx in range(attempts):
+        try:
+            return _run(cmd, timeout=timeout, check=True)
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < attempts:
+                print(f"[retry {idx + 1}/{attempts - 1}] {' '.join(cmd[:3])} failed, waiting {backoff_s:.0f}s...", flush=True)
+                time.sleep(backoff_s)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _upload_chunked(session: str, local_path: Path, remote_path: str, chunk_mb: int = 2) -> None:
+    limit = chunk_mb * 1024 * 1024
+    total = local_path.stat().st_size
+    if total <= limit:
+        _run_retry(["colab", "upload", "-s", session, str(local_path), remote_path], timeout=60)
+        return
+
+    n_parts = (total + limit - 1) // limit
+    print(f"[upload] {local_path.name} is {total / (1024 * 1024):.1f} MB -> uploading in {n_parts} chunks...", flush=True)
+    remote_parts: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="laypaw_up_") as tmp_dir:
+        with local_path.open("rb") as src_f:
+            for idx in range(n_parts):
+                chunk = src_f.read(limit)
+                part_file = Path(tmp_dir) / f"part_{idx:03d}.bin"
+                part_file.write_bytes(chunk)
+                r_part = f"/tmp/_up_part_{idx:03d}.bin"
+                _run_retry(["colab", "upload", "-s", session, str(part_file), r_part], timeout=60)
+                remote_parts.append(r_part)
+                print(f"[upload] chunk {idx + 1}/{n_parts} done", flush=True)
+
+    merge_py = (
+        "import os\n"
+        f"parts = {json.dumps(remote_parts)}\n"
+        f"dst = {remote_path!r}\n"
+        "with open(dst, 'wb') as out_f:\n"
+        "    for p in parts:\n"
+        "        with open(p, 'rb') as in_f:\n"
+        "            while True:\n"
+        "                buf = in_f.read(4 * 1024 * 1024)\n"
+        "                if not buf: break\n"
+        "                out_f.write(buf)\n"
+        "        os.remove(p)\n"
+        f"assert os.path.getsize(dst) == {total}, f'size mismatch: {{os.path.getsize(dst)}} != {total}'\n"
+        "print('MERGE_OK', os.path.getsize(dst))\n"
+    )
+    _exec_py(session, merge_py, timeout=120)
+
+
+def _download_chunked(session: str, remote_path: str, local_path: Path, chunk_mb: int = 2) -> None:
+    limit = chunk_mb * 1024 * 1024
+    prep_py = (
+        "import json, os\n"
+        f"src = {remote_path!r}\n"
+        f"limit = {limit}\n"
+        "total = os.path.getsize(src)\n"
+        "parts = []\n"
+        "if total > limit:\n"
+        "    with open(src, 'rb') as in_f:\n"
+        "        idx = 0\n"
+        "        while True:\n"
+        "            buf = in_f.read(limit)\n"
+        "            if not buf: break\n"
+        "            rp = f'/tmp/_dn_part_{idx:03d}.bin'\n"
+        "            with open(rp, 'wb') as pf:\n"
+        "                pf.write(buf)\n"
+        "            parts.append(rp)\n"
+        "            idx += 1\n"
+        "print('CHUNK_META:' + json.dumps({'total': total, 'parts': parts}))\n"
+    )
+    out = _exec_py(session, prep_py, timeout=120)
+    meta_line = next((ln for ln in out.splitlines() if ln.startswith("CHUNK_META:")), None)
+    if not meta_line:
+        raise RuntimeError(f"Failed to inspect remote size for {remote_path}:\n{out}")
+    meta = json.loads(meta_line.split("CHUNK_META:", 1)[1])
+    total = int(meta["total"])
+    parts: list[str] = meta["parts"]
+
+    if not parts:
+        _run_retry(["colab", "download", "-s", session, remote_path, str(local_path)], timeout=60)
+        return
+
+    print(f"[download] {remote_path} is {total / (1024 * 1024):.1f} MB -> downloading {len(parts)} chunks...", flush=True)
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="laypaw_dn_") as tmp_dir:
+        with local_path.open("wb") as out_f:
+            for idx, r_part in enumerate(parts):
+                l_part = Path(tmp_dir) / f"part_{idx:03d}.bin"
+                _run_retry(["colab", "download", "-s", session, r_part, str(l_part)], timeout=60)
+                out_f.write(l_part.read_bytes())
+                print(f"[download] chunk {idx + 1}/{len(parts)} done", flush=True)
+    got = local_path.stat().st_size
+    if got != total:
+        raise RuntimeError(f"Downloaded chunk mismatch for {local_path}: {got} != {total}")
+    _exec_py(session, f"import os\nfor p in {json.dumps(parts)}:\n    if os.path.exists(p): os.remove(p)\n", timeout=30)
+
+
 def _get_ccu_usage() -> tuple[float | None, float | None, int | None]:
     proc = _run(["colab", "usage"], timeout=30, check=False)
     txt = proc.stdout + "\n" + proc.stderr
@@ -136,8 +237,8 @@ def run_matte_clips(
     print(f"[matte] Starting {gpu} GPU session '{session}' ({ccu_rate} CCU/h), NO Drive mount ...", flush=True)
     try:
         _run(["colab", "new", "-s", session, "--gpu", gpu], timeout=180)
-        _run(["colab", "upload", "-s", session, str(WORKER_PATH), "/tmp/matte_clips_worker.py"], timeout=60)
-        _run(["colab", "upload", "-s", session, str(input_zip), "/tmp/clips_rgb.zip"], timeout=180)
+        _run_retry(["colab", "upload", "-s", session, str(WORKER_PATH), "/tmp/matte_clips_worker.py"], timeout=60)
+        _upload_chunked(session, input_zip, "/tmp/clips_rgb.zip")
 
         _run_background_and_poll(
             session,
@@ -153,8 +254,8 @@ def run_matte_clips(
             timeout_s=900,
         )
         print("[matte] Matting finished; downloading clips_matted.zip ...", flush=True)
-        _run(["colab", "download", "-s", session, "/tmp/clips_matted.zip", str(out_zip)], timeout=240)
-        _run(["colab", "download", "-s", session, "/tmp/matte_meta.json", str(meta_out)], timeout=30)
+        _download_chunked(session, "/tmp/clips_matted.zip", out_zip)
+        _run_retry(["colab", "download", "-s", session, "/tmp/matte_meta.json", str(meta_out)], timeout=30)
     finally:
         try:
             _run(["colab", "stop", "-s", session], timeout=45, check=False)
