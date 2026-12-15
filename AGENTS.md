@@ -5,6 +5,7 @@
 ## 当前重心与客户端入口
 
 - **当前唯一优先级（第一步）**：根据用户提供的宠物照片（可结合 AI 生成关键姿态/动作短片并做发丝级抠图），生成高还原度、像真的活在桌面上的 **2.5D 桌面宠物**，暂不开发其他无关模块（2026-12-13 已按用户指示彻底清理早期 3D 静态基线与历史缓存）。
+- **第一版代表猫制作方案**：见 [docs/CATS_V1.md](docs/CATS_V1.md)（英短蓝猫、布偶、橘猫，分四阶段执行，之后所有 AI 按该方案执行；保留现有 `my_cat` 不删除不覆盖）。
 - Windows 原生原型在 `apps/laypaw_win`，先读 `docs/ALIVE.md` 和 `docs/HANDOFF.md` 最新条目。原生测试使用 `cargo test --locked --manifest-path apps/laypaw_win/Cargo.toml`。
 
 ## 已确认的方向

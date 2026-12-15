@@ -10,7 +10,7 @@ use crate::physics::{PetSim, PetState};
 use crate::renderer::{draw_particle, PetRenderer};
 use crate::travel::Trip;
 
-const FADE_SECS: f32 = 0.22;
+const FADE_SECS: f32 = 0.10;
 
 #[derive(Clone, Debug)]
 pub enum ClipFrames {
@@ -65,6 +65,12 @@ pub enum ClipKind {
     Pet,
 }
 
+impl ClipKind {
+    fn is_walk(self) -> bool {
+        matches!(self, Self::Walk)
+    }
+}
+
 pub struct ClipPlayer {
     pub kind: ClipKind,
     pub elapsed: f32,
@@ -75,7 +81,7 @@ pub struct ClipPlayer {
     bag: Vec<ClipKind>,
     trip: Option<Trip>,
     cache: Option<(ClipKind, usize, ImageLayer)>,
-    fade_from: Option<ImageLayer>,
+    fade_from: Option<(ImageLayer, bool)>,
     fade_age: f32,
     scratch: Vec<u8>,
 }
@@ -213,9 +219,16 @@ impl ClipPlayer {
         if self.kind == next {
             return;
         }
-        if let Ok(prev) = self.ensure_cached(bank) {
-            self.fade_from = Some(prev);
+        if self.kind.is_walk() != next.is_walk() {
+            // Switch directly between sitting and walking groups without ghosting crossfade.
+            self.fade_from = None;
+            self.fade_age = FADE_SECS;
+        } else if let Ok(prev) = self.ensure_cached(bank) {
+            self.fade_from = Some((prev, self.facing_left));
             self.fade_age = 0.0;
+        } else {
+            self.fade_from = None;
+            self.fade_age = FADE_SECS;
         }
         self.kind = next;
         self.elapsed = 0.0;
@@ -312,10 +325,13 @@ impl ClipPlayer {
                         if pick == ClipKind::Walk {
                             let prefer_left = (lcg_next(&mut self.seed) & 1) == 0;
                             let bodies = 1.2 + ((lcg_next(&mut self.seed) % 100) as f32) * 0.015;
-                            if let Some(trip) = Trip::plan(x, size, area, prefer_left, bodies, 0.24)
+                            if let Some(mut trip) =
+                                Trip::plan(x, size, area, prefer_left, bodies, 0.24)
                             {
+                                let start_left = trip.advance(0.0).left;
                                 self.trip = Some(trip);
                                 self.transition_to(ClipKind::Walk, bank);
+                                self.facing_left = start_left;
                             } else if !bank.actions.is_empty() {
                                 let idx =
                                     (lcg_next(&mut self.seed) as usize) % bank.actions.len();
@@ -388,7 +404,7 @@ impl ClipPlayer {
                 stretch,
                 0.0,
             );
-            if let Some(prev) = self.fade_from.as_ref() {
+            if let Some((prev, prev_facing_left)) = self.fade_from.as_ref() {
                 let w_cur = (self.fade_age / FADE_SECS).clamp(0.0, 1.0);
                 let w_prev = 1.0 - w_cur;
                 if w_prev > 0.02 {
@@ -397,7 +413,7 @@ impl ClipPlayer {
                         &mut self.scratch,
                         size,
                         prev,
-                        false,
+                        *prev_facing_left,
                         0.96,
                         0.965,
                         sim.drag_angle,
@@ -558,5 +574,99 @@ mod tests {
             .buffer
             .chunks_exact(4)
             .all(|px| px[..3].iter().all(|&v| v <= px[3])));
+    }
+
+    fn asymmetric_png() -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut data = Vec::with_capacity(4 * 4 * 4);
+            for _y in 0..4 {
+                for x in 0..4 {
+                    if x < 2 {
+                        data.extend_from_slice(&[240, 240, 240, 255]);
+                    } else {
+                        data.extend_from_slice(&[0, 0, 0, 0]);
+                    }
+                }
+            }
+            writer.write_image_data(&data).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn cross_group_switches_directly_and_same_group_fades_short() {
+        let bank = make_bank();
+        let mut player = ClipPlayer::new(11);
+
+        // Same-group transition (Idle -> Action) keeps a short 0.10s fade
+        player.transition_to(ClipKind::Action(0), &bank);
+        assert!(player.fade_from.is_some());
+        assert_eq!(player.fade_age, 0.0);
+
+        // Expires cleanly within ~0.10s
+        let sim = PetSim::new();
+        let area = WorkRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        player.step(&bank, 0.11, true, 500, 320, area, &sim);
+        assert!(player.fade_from.is_none());
+
+        // Cross-group transitions (Idle -> Walk, Walk -> Idle, Walk -> Pet) switch directly
+        player.transition_to(ClipKind::Idle, &bank);
+        player.fade_from = None;
+        player.transition_to(ClipKind::Walk, &bank);
+        assert!(player.fade_from.is_none());
+
+        player.facing_left = true;
+        player.transition_to(ClipKind::Idle, &bank);
+        assert!(player.fade_from.is_none());
+        assert!(!player.facing_left);
+
+        player.transition_to(ClipKind::Walk, &bank);
+        player.transition_to(ClipKind::Pet, &bank);
+        assert!(player.fade_from.is_none());
+
+        // Same-group transition (Idle -> Pet) still enables crossfade
+        player.transition_to(ClipKind::Idle, &bank);
+        player.transition_to(ClipKind::Pet, &bank);
+        assert!(player.fade_from.is_some());
+    }
+
+    #[test]
+    fn fade_out_preserves_previous_facing_direction() {
+        let bank = ClipBank {
+            fps: 10.0,
+            idle: ClipSeq {
+                frames: ClipFrames::Bytes(vec![asymmetric_png(); 2]),
+            },
+            actions: vec![ClipSeq {
+                frames: ClipFrames::Bytes(vec![tiny_png([0, 0, 0, 0]); 2]),
+            }],
+            nap: None,
+            walk: None,
+            pet: None,
+        };
+        let mut player = ClipPlayer::new(5);
+        player.facing_left = true;
+        // Same-group switch resets facing_left to false, but fade_from must remember true.
+        player.transition_to(ClipKind::Action(0), &bank);
+        assert!(!player.facing_left);
+        assert_eq!(player.fade_from.as_ref().map(|(_, left)| *left), Some(true));
+
+        let mut renderer = PetRenderer::new(100);
+        let sim = PetSim::new();
+        player.render(&bank, &mut renderer, &sim);
+
+        // Source sprite has left half opaque; with facing_left=true it must mirror to the right half.
+        assert_eq!(renderer.alpha_at(35, 50), 0);
+        assert!(renderer.alpha_at(65, 50) > 200);
     }
 }

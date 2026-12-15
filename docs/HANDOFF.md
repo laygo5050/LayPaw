@@ -235,3 +235,145 @@ LayPaw 是轻量的 Windows 桌面软件。用户要先实现四个离线模块�
   5. `python -B -X utf8 tools/verify.py`：`VERIFY_OK clean Step-1 checks passed.`。
 - **诚实视觉记录与下一步**：
   - 其余 7 个动作四边完全留白无裁切；唯 `play_pounce` 直立最高点时耳尖略触及原始 720p 顶部边沿（属跳起极值帧）。整体已达到高还原真猫自主活体桌面体验，其余模块（水族馆/城市/仓鼠与任意照片一键自动生成链路）待后续继续开发，尚不作全功能正式版宣称。
+
+---
+
+## 2026-12-14 · 修复运动拖影、跨组重影、残影朝向与坐走缩放不一致（代码与离线验证完成，真实素材重跑待补齐）
+
+- **实际执行者与决策来源**：Antigravity（按用户本轮明确的 5 项修改要求执行；未调用外部 GPU 或 Colab）。
+- **代码改动与说明**：
+  1. [matte_clips_worker.py](../tools/colab_pet/matte_clips_worker.py)：
+     - 抽出 `_temporal_smooth_alphas()`，改为仅对静止区域（`|a_prev - a_cur| < 24` 且 `|a_next - a_cur| < 24`）做 `0.15 / 0.70 / 0.15` 3 帧平滑，运动区域保留原始 `a_cur`，消除前后帧 15% 拖影。
+     - 抽出 `_compute_group_crop()` 与 `_compute_group_layouts()`，固定 `pad_bot = 12` 对齐足底基准线，取 `sit` 组与 `walk` 组 `raw_scale` 的最小值作为全局 `unified_scale`，确保坐姿与走路切换时不突变大小，并在 `meta` 中记录 `raw_scale`、`scale` 与 `unified_scale`。
+  2. [clips.rs](../apps/laypaw_win/src/clips.rs)：
+     - `FADE_SECS` 由 `0.22` 缩短为 `0.10`；坐姿组与走路组之间（`self.kind.is_walk() != next.is_walk()`）改为直接切换不交叉淡化，仅同组内保留 `0.10s` 淡化。
+     - `fade_from` 改为 `Option<(ImageLayer, bool)>`，在 `transition_to()` 中保存切换前的 `self.facing_left` 并在 `render()` 中按保存朝向绘制淡出帧；同时在 `Trip::plan()` 进入 `Walk` 时立即把首帧 `self.facing_left` 设为 `trip.advance(0.0).left`。
+     - 新增单测 `cross_group_switches_directly_and_same_group_fades_short` 与 `fade_out_preserves_previous_facing_direction`。
+  3. [export_slowmo_compare.py](../tools/colab_pet/export_slowmo_compare.py) 与 [test_matte_clips.py](../tools/colab_pet/test_matte_clips.py)：新增深色壁纸（`#181c24`）左右慢放对比 MP4 导出脚本及对应合成帧单测。
+- **已验证命令与实际结果**：
+  1. `py -B -X utf8 tools/colab_pet/test_matte_clips.py`：`MATTE_CLIPS_TESTS_OK`（覆盖静止平滑/运动保真、统一 `unified_scale` 与足底对齐、以及 `export_slowmo_compare.py` 合成编码生成非空 MP4）。
+  2. `py -B -X utf8 tools/verify.py`：`OK multi-pet auto-rigging & single-image synthesis checks`、`OK error recovery & existing-pet preservation checks`、Rust `27 passed; 0 failed; 0 ignored`、`OK python syntax checked (15 files under tools/)`、`VERIFY_OK clean Step-1 checks passed.`。
+  3. `cargo build --locked --release --manifest-path apps/laypaw_win/Cargo.toml`：零警告编译产出 `apps/laypaw_win/target/release/laypaw.exe`（`8,767,488` 字节）。
+- **阻塞与未完成项（诚实说明）**：
+  - 当前工作区为干净 Git 克隆（`.gitignore` 排除了 `/build/`），本机无历史 Flow 原视频、`my_cat` 帧包，且未登录 `colab` CLI 默认凭据（`colab sessions` 触发 OAuth 登录提示）。
+  - 因此**第 1 项末尾「用 Flow 原视频重新跑 `run_matte_clips.py` 生成 `my_cat` 帧包」**与**第 5 项「导出真实 `my_cat` 的 `play_pounce` 与 `walk_cycle` 修改前 vs 修改后慢放对比视频」**在本机暂无法执行，代码及对比工具已就绪，待在存有原视频和已登录 Colab 的环境运行以下两步：
+    1. 重跑批抠图：`python -B -X utf8 tools/colab_pet/run_matte_clips.py --input-zip <clips_rgb.zip> --out-zip build/my_cat/v2/clips_matted_v3.zip --billing-json build/my_cat/v2/matte_billing_v3.json --out-size 384`
+    2. 导出对比视频：`python -B -X utf8 tools/colab_pet/export_slowmo_compare.py --before-dir <旧版_my_cat/clips> --after-dir <新版_my_cat/clips> --out build/my_cat/v2/compare_slowmo_dark.mp4 --clips play_pounce walk_cycle --fps 4`
+
+---
+
+## 2026-12-14 · 固化《第一版代表猫制作方案》并完成第一阶段开工前只读核查
+
+- **实际执行者与决策来源**：Antigravity（按用户本轮指令原样保存制作方案并在 `AGENTS.md` 添加链接；通过 `browser` 子代理对 `https://flow.google.com` 执行只读检查；**未生成任何图像或视频，Flow 消耗 0 额度，Colab 消耗 0 CCU**）。
+- **实际变更**：
+  - 新增 [docs/CATS_V1.md](CATS_V1.md)：原样保存英短蓝猫、布偶、橘猫四阶段制作方案（含保留 `my_cat`、分阶段确认、Flow/Colab 额度预估与汇报、以及各阶段验收清单要求）。
+  - 修改 [AGENTS.md](../AGENTS.md)：在 `## 当前重心与客户端入口` 下新增一行指向 `docs/CATS_V1.md` 的链接，声明后续所有 AI 按该方案执行且保留 `my_cat`。
+- **复现命令与实测结果**：
+  1. `py -B -X utf8 tools/verify.py`（注：本机 `python` 为 Microsoft Store 占位快捷方式退出码 1，`py` 为 Python 3.14.0）：
+     - `OK  multi-pet auto-rigging & single-image synthesis checks`
+     - `OK  error recovery & existing-pet preservation checks`
+     - Rust `cargo test --locked --manifest-path apps/laypaw_win/Cargo.toml`：`27 passed; 0 failed; 0 ignored`
+     - `OK  python syntax checked (15 files under tools/)`
+     - `VERIFY_OK  clean Step-1 checks passed.`
+  2. `https://flow.google.com` 只读检查（`browser` 子代理）：当前浏览器未登录 Google 账号，`flow.google.com` 重定向至公开介绍页 `flow.google.com/about`，尝试点击创建跳转到受保护认证域名 `accounts.google.com` 时被阻止（`LOGIN_REQUIRED`）。公开页面仅写明 Nano Banana 3 / Nano Banana Pro / Nano Banana 2.1 可用、费用因模型与图/视频选择而异，未显示单图精确扣费数值与当前账号余额。
+- **未完成与待确认项**：
+  - 第一至第四阶段均尚未启动；未生成任何候选图或视频；未触及既有未提交改动及 `my_cat`。
+  - **第一阶段（形象设计）额度预估**：
+    - Flow：需为 3 只猫（英短 B1–B8、布偶 R1–R8、橘猫 O1–O8）共生成 24 张 `16:9` 坐姿候选图（建议预留约 20%–30% 重试余量，即总计约 24–32 张的生成量；因当前 Flow 未登录，单张精确扣费与可用余额尚待登录后核实）。
+    - Colab：**0 CCU**（第一阶段对比页 `build/cats_v1/review/index.html` 的简单抠图与 256 像素深/浅壁纸预览可通过本地 Python `tools/pet_pipeline/bg_remove.py` 完成，无需启用 Colab GPU）。
+- **下一步**：
+  - 请用户在浏览器中登录 `flow.google.com` 并确认是否启动第一阶段出图；获确认后先核实登录后 Nano Banana 实际单次/单张扣费并生成 B1–B8、R1–R8、O1–O8 与 `build/cats_v1/review/index.html`，随后停下等待挑选。
+
+---
+
+## 2026-12-14 · 第一版代表猫第一阶段（形象设计）24 张坐姿候选图与对比页产出（停下待选）
+
+- **实际执行者与决策来源**：Antigravity（含 `browser` 子代理操作用户已登录的 `flow.google.com` 项目 `LayPaw Cats V1 Stage1`，其中第 4 批触发 Flow 异常活动风控后由用户在浏览器手动提交补齐剩余批次，随后由 `browser` 子代理下载 2K 原图并由本地脚本完成简单抠图与对比页；**未生成任何视频，未进入第二阶段，未触动 `my_cat`**）。
+- **新增与产物文件**：
+  - 本地简单抠图与对比页构建脚本：[tools/cats_v1/build_stage1_review.py](../tools/cats_v1/build_stage1_review.py)（纯 `PIL` + `numpy`，二维二次背景拟合 + 色度偏离与 3×3 局部梯度保护 + 下部地面投影区去影 + 边缘去灰，输出 256×256 深色 `#1e2128` / 浅色 `#f4f1eb` 预览与检查拼图）。
+  - 24 张全分辨率 2K 候选图（均经 SHA-256 唯一性校验，全部 `2720×1530` `16:9`）：
+    - `build/cats_v1/stage1/candidates/{B1..B8,R1..R8,O1..O8}.png`（对应 Flow 原始 JPEG 留存于 `build/cats_v1/stage1/raw/`，另有多出的一批 4 张布偶原图留存于 `build/cats_v1/stage1/extra_ragdoll/`）
+    - `build/cats_v1/stage1/meta.json`
+  - 交付对比页与拼图证据：
+    - [build/cats_v1/review/index.html](../build/cats_v1/review/index.html)（每只猫一行横向展示大图，点击可放大，下方并排 256×256 深色 `#1e2128` 与浅色 `#f4f1eb` 简单抠图预览）
+    - [inspect_B.png](../build/cats_v1/review/inspect_B.png)、[inspect_R.png](../build/cats_v1/review/inspect_R.png)、[inspect_O.png](../build/cats_v1/review/inspect_O.png)
+- **实际额度消耗与失败重来次数**：
+  - **Flow 额度**：使用 `Nano Banana 3`（图片模式，`16:9`，`x4`，`2K`），当前账号下显示单次消耗 `0` 点数，实际余额 `1,050 → 1,050`（**实耗 0 点**）。
+  - **失败/重来次数**：**1 次**（自动连续提交第 4 批布偶 `R5–R8` 时触发 Flow 异常活动拦截 `本次生成不计费`，未绕过风控，改为由用户在页面手动提交 `R5–R8`、`O1–O4`、`O5–O8` 后下载补齐；此外本地简单抠图脚本经 2 次目视复核调参，消除了地面投影块、`R1/R2` 肩部白毛误抠与 `B3/B7/B8/O1` 背部残留背景块）。
+  - **Colab 额度**：**0 CCU**（全程本地 Python 简单抠图）。
+- **复现命令与实测结果**：
+  1. `py -B -X utf8 tools/cats_v1/build_stage1_review.py --meta-json build/cats_v1/stage1/meta.json`：`STAGE1_REVIEW_OK  html=D:\Code\LayPaw\build\cats_v1\review\index.html`。
+  2. `py -B -X utf8 tools/verify.py`：`OK multi-pet auto-rigging & single-image synthesis checks`、`OK error recovery & existing-pet preservation checks`、Rust `27 passed; 0 failed; 0 ignored`、`OK python syntax checked (16 files under tools/)`、`VERIFY_OK clean Step-1 checks passed.`。
+- **诚实视觉观察与未测项**：
+  - 全部 24 张候选图均为写实坐姿 3/4 视角、16:9 居中大留白、浅灰无缝背景、无项圈配饰；英短 `B1–B8` 均为纯蓝灰无白斑 + 橘铜眼；布偶 `R1–R8` 均为海豹重点色加白手套 + 蓝眼 + 长顺毛；橘猫 `O1–O8` 均为橘色虎斑 + 浅色下巴胸口 + 琥珀眼。
+  - 24 张 256px 简单抠图经 `inspect_B.png` / `inspect_R.png` / `inspect_O.png` 目视复核均无大块背景残留或毛发误抠；因属第一阶段本地简单抠图，极细胡须与超细腻发丝未做 BiRefNet 精抠（留待第三阶段正式视频/帧抠图处理）。
+  - **未做/未测项**：尚未选定最终 3 只代表猫形象；第二阶段（站姿 W / 揣手睡 Z）、第三阶段（英短 12 段动作与引擎改造）及第四阶段均未开始，未生成任何视频。
+- **下一步**：
+  - 停下等待用户打开 `build/cats_v1/review/index.html` 挑选三只猫的候选编号（或提出局部微调意见再出一轮），确认三只坐姿定稿后方可估算并启动第二阶段。
+
+---
+
+## 2026-12-14 · 第一阶段第二轮（方案 B）英短 3 种「更萌/婴儿感」梯度图产出（中途风控停下，先选定英短风格再对齐布偶/橘猫）
+
+- **实际执行者与决策来源**：Antigravity（用户反馈第一轮 24 张整体偏像且偏标准成猫，选择切回「方案 B」先试跑英短蓝猫拉开风格差异；已按指令立刻取消原第二阶段空白任务，未作任何参考图生图，未生成视频，未触动 `my_cat`）。
+- **新增与产物文件**：
+  - `build/cats_v1/stage1_round2/candidates/{B9..B14}.png`（6 张 `2720×1530` `16:9` 2K 候选，对应原始 JPEG 存于 `build/cats_v1/stage1_round2/raw/`）：
+    - `B9`、`B10`：幼态大眼版（4 个月幼猫头身比 + 大圆橘铜眼）
+    - `B11`、`B12`：超圆发腮毛球团子版（超宽胖月饼脸 + 矮胖麻薯身型）
+    - `B13`、`B14`：微歪头灵动萌感版（小猫比例 + 微歪头看镜头）
+  - 扩展脚本：[tools/cats_v1/build_stage1_review.py](../tools/cats_v1/build_stage1_review.py)（新增 `--round2-british` 对比模式）。
+  - 梯度对比交付：[british_styles.html](../build/cats_v1/review_round2/british_styles.html)、[british_styles.png](../build/cats_v1/review_round2/british_styles.png)（将第一轮 `B3` 与第二轮 `B9–B14` 并排展示，含 256×256 `#1e2128` 与 `#f4f1eb` 简单抠图预览）。
+- **实际额度消耗与失败重来次数**：
+  - **Flow 额度**：`Nano Banana 3`（图片模式，`16:9`，`x2`，`2K`），生成 `B9–B14` 3 批共 6 张（起止设置显示 `0` 点数，起始余额 `1,050`；触发风控后按规范立即停止未再弹窗复核账户余额）。
+  - **失败/拦截**：**1 次**（第 4 批 `B15–B16` 触发 `BOT_CHECK_DETECTED` 异常活动拦截，未尝试绕过或自动重试）。
+  - **Colab 额度**：**0 CCU**。
+- **复现命令与实测结果**：
+  1. `py -B -X utf8 tools/cats_v1/build_stage1_review.py --round2-british`：`ROUND2_BRITISH_OK  html=D:\Code\LayPaw\build\cats_v1\review_round2\british_styles.html`。
+  2. `py -B -X utf8 tools/verify.py`：`27 passed; 0 failed`、16 个 Python 文件语法通过、`VERIFY_OK clean Step-1 checks passed.`。
+- **诚实视觉观察与下一步**：
+  - `B9–B14` 均为纯蓝灰无白毛、橘铜色大眼、浅灰无缝背景、无项圈配饰，且 `B9/B10`（幼态）、`B11/B12`（发腮团子）、`B13/B14`（歪头萌感）三组之间以及与第一轮 `B3`（标准成猫）已拉开肉眼明显差异；`B9`/`B10` 右耳外缘各有极微小 1–2px 杂点，其余轮廓干净。
+  - **未做项**：`B15–B16` 以及第二轮布偶、橘猫尚未生成；第二至第四阶段未开始。
+  - **建议下一步**：请用户先看 [british_styles.html](../build/cats_v1/review_round2/british_styles.html) 或 [british_styles.png](../build/cats_v1/review_round2/british_styles.png)，选定英短喜欢的方向与编号，确认后直接按同一画风比例统一生成布偶与橘猫候选图（三只风格天然一致且能减少触发风控的提交次数）。
+
+---
+
+## 2026-12-14 · 第一阶段第二轮（方案 B）三只代表猫「更萌/婴儿感」梯度对比完结（停下待选）
+
+- **实际执行者与决策来源**：Antigravity（先经 `browser` 子代理在 `flow.google.com` 生成 `R9–R10`；因连续提交再次触发 Flow 异常活动风控及网页端报错，用户确认改用 Antigravity 内置 `image-generator` 补齐其余对比图；**未生成任何视频，未进入第二阶段，未触动 `my_cat`**）。
+- **实际来源与文件清单**：
+  - Flow `Nano Banana 3`（`2720×1530`，`16:9`）：英短 `B9–B14`、布偶 `R9–R10`。
+  - Antigravity 内置 `image-generator`（Nano Banana，`1344×756` `16:9`）：布偶 `R11–R14`（发腮团子 / 微歪头萌感）、橘猫 `O9, O11, O13, O14`（幼态大眼 / 发腮团子 / 微歪头萌感）。
+  - 16 张第二轮候选图均通过 SHA-256 唯一性检验并保存至 `build/cats_v1/stage1_round2/candidates/`（原件位于 `raw/`）。
+  - 对比脚本与交付产物：[build_stage1_review.py](../tools/cats_v1/build_stage1_review.py)（新增 `--round2-all` 与平滑中性壁纸高光去影逻辑）、[index.html](../build/cats_v1/review_round2/index.html)、[inspect_B2.png](../build/cats_v1/review_round2/inspect_B2.png)、[inspect_R2.png](../build/cats_v1/review_round2/inspect_R2.png)、[inspect_O2.png](../build/cats_v1/review_round2/inspect_O2.png)。
+- **实际额度消耗与失败/拦截次数**：
+  - **Flow 额度**：`R9–R10` 与此前 `B9–B14` 均为 `0` 点数，余额维持 `1,050`（**实耗 0 点**）。
+  - **Colab 额度**：**0 CCU**。
+  - **失败/重来次数**：Flow 网页端在第二轮累计触发 **2 次**反自动化拦截（`B15–B16` 与 `R11–R12`）及代理断连/网页异常各 1 次；切换内置 `image-generator` 后成功产出 8 张，其中 `O10`、`O12` 与 3 次纯缩图复跑因服务端临时 503/429 配额耗尽（约 5 小时恢复）按规范跳过未重跑（橘猫已具备全部 4 种方向代表图 `O6 / O9 / O11 / O13–O14`）。
+- **复现命令与实测结果**：
+  1. `py -B -X utf8 tools/cats_v1/build_stage1_review.py --round2-all`：`ROUND2_ALL_OK  html=D:\Code\LayPaw\build\cats_v1\review_round2\index.html`。
+  2. `py -B -X utf8 tools/verify.py`：`27 passed; 0 failed`、16 个 Python 文件语法检查通过、`VERIFY_OK clean Step-1 checks passed.`。
+- **诚实视觉观察与未测项**：
+  - `inspect_B2.png`、`inspect_R2.png`、`inspect_O2.png` 经目视复核：三只猫均明显拉开「标准成猫 / 幼态大眼 / 发腮毛球团子 / 微歪头萌感」四档梯度；新增高光墙面清理条款后 `R13`、`O11`、`O13` 棚拍高光残影已彻底消除；唯 `R10` 右后爪阴影缘尚有极小 4px 缺口（同组 `R9` 干净完整）。
+  - 内置生图所得的 `R11–R14`、`O9, O11, O13, O14`（`1344×756`）部分画面占高偏大（`R11`/`R12`/`R14` 约 75%–85%，`R13`/`O9`/`O13` 约 50%）；若用户选中占高偏大的编号，进入第二阶段前用本地浅灰无缝背景外扩居中即可对齐到画面一半高度。
+  - **未做项**：第二至第四阶段尚未开始，未生成任何视频。
+- **下一步**：
+  - 停下等待用户从 [review_round2/index.html](../build/cats_v1/review_round2/index.html) 中选定三只代表猫各自最终采用的编号，确认后再估算第二阶段额度并制作站姿 `W` 与揣手睡 `Z`。
+
+---
+
+## 2026-12-14 · 第一阶段素材归档至 Google Drive 并推送代码至 GitHub
+
+- **实际执行者与决策来源**：Antigravity（按用户要求将不进 Git 的大图片与后续视频/模型目录统一归档至 Google Drive，并完成代码提交与推送；`0` Flow 点数、`0` Colab CCU）。
+- **新增脚本与云盘结构**：
+  - 新增幂等同步脚本：[tools/cats_v1/sync_gdrive.py](../tools/cats_v1/sync_gdrive.py)（基于官方 `gdrive` 插件 CLI，支持 `--stage1` 与通用 `--sync-dir`，内置 403/429/502 瞬断重试与全盘翻页保护）。
+  - 云盘归档路径 `MyDrive/LayPaw-Assets/`：
+    - `cats_v1/stage1/`：4 个文件共 `78.49 MB`（`inspect_B.png`、`inspect_R.png`、`inspect_O.png` 及完整归档包 `cats_v1_stage1_complete.zip`，内含全部 24 张第一轮 2K 原图、4 张额外布偶图、`meta.json` 与离线网页 `review/`）
+    - `cats_v1/stage1_round2/`：5 个文件共 `36.01 MB`（`inspect_B2.png`、`inspect_R2.png`、`inspect_O2.png`、`british_styles.png` 及完整归档包 `cats_v1_stage1_round2_complete.zip`，内含全部 16 张第二轮原图与离线网页 `review_round2/`）
+    - 预留目录：`models/`、`custom_demo/my_cat/`、`cats_v1/stage2/`、`cats_v1/stage3_british/`、`cats_v1/stage4/`
+- **复现命令与实测结果**：
+  1. `py -B -X utf8 tools/cats_v1/sync_gdrive.py --stage1`：`GDRIVE_STAGE1_OK  total_files=9 total_mb=114.50`（上传逐个返回 0；后续单独调用 `gdrive readonly tree` 复查目录树时因共享插件项目触发每分钟查询限流 403 `RATE_LIMIT_EXCEEDED` 未能拉出完整树）。
+  2. `py -B -X utf8 tools/verify.py`：`27 passed; 0 failed`、17 个 Python 文件语法检查通过、`VERIFY_OK clean Step-1 checks passed.`。
+  3. `py -B -X utf8 tools/colab_pet/test_matte_clips.py`：`MATTE_CLIPS_TESTS_OK`。
+  4. 隐私扫描：确认全部变更及新增文件未包含任何个人邮箱、OAuth 令牌、凭据或云盘私有 ID。
+- **异地恢复与下一步**：
+  - 换机后只需 `git pull`，并从 Google Drive `MyDrive/LayPaw-Assets/cats_v1/` 下载两个 `.zip` 解压到 `build/cats_v1/` 即可恢复全部原图与离线对比页；等待用户选定三只代表猫最终编号后估算并开启第二阶段（站姿 `W` 与揣手睡 `Z`），未生成任何视频，`my_cat` 保持未动。

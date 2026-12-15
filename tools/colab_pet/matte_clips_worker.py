@@ -78,6 +78,106 @@ def _decontaminate_and_pack(rgb_arr, alpha_u8, bg_rgb: tuple[float, float, float
     return Image.fromarray(rgba, mode="RGBA")
 
 
+def _temporal_smooth_alphas(raw_alphas: list) -> list:
+    import numpy as np
+
+    n = len(raw_alphas)
+    if n == 0:
+        return []
+    smooth_alphas: list[np.ndarray] = []
+    for idx in range(n):
+        a_prev = raw_alphas[(idx - 1) % n].astype(np.float32)
+        a_cur = raw_alphas[idx].astype(np.float32)
+        a_next = raw_alphas[(idx + 1) % n].astype(np.float32)
+        still = (np.abs(a_prev - a_cur) < 24.0) & (np.abs(a_next - a_cur) < 24.0)
+        blended = 0.15 * a_prev + 0.70 * a_cur + 0.15 * a_next
+        sm = np.clip(np.where(still, blended, a_cur) + 0.5, 0.0, 255.0).astype(np.uint8)
+        smooth_alphas.append(sm)
+    return smooth_alphas
+
+
+def _compute_group_crop(
+    all_clips: dict[str, list[tuple[Path, object]]],
+    group_names: list[str],
+    w0: int,
+    h0: int,
+) -> tuple[int, int, int, int]:
+    import numpy as np
+
+    gx0, gy0, gx1, gy1 = w0, h0, 0, 0
+    for cname in group_names:
+        for _, alpha in all_clips[cname]:
+            ys, xs = np.where(alpha >= 28)
+            if ys.size == 0:
+                continue
+            gx0 = min(gx0, int(xs.min()))
+            gx1 = max(gx1, int(xs.max()))
+            gy0 = min(gy0, int(ys.min()))
+            gy1 = max(gy1, int(ys.max()))
+    if gx1 <= gx0 or gy1 <= gy0:
+        raise RuntimeError(f"Empty foreground bounding box for group {group_names}")
+    bw = gx1 - gx0 + 1
+    bh = gy1 - gy0 + 1
+    pad_x = max(16, int(bw * 0.08))
+    pad_top = max(16, int(bh * 0.08))
+    pad_bot = 12
+    cx0 = max(0, gx0 - pad_x)
+    cx1 = min(w0, gx1 + 1 + pad_x)
+    cy0 = max(0, gy0 - pad_top)
+    cy1 = min(h0, gy1 + 1 + pad_bot)
+    return (cx0, cy0, cx1, cy1)
+
+
+def _compute_group_layouts(
+    all_clips: dict[str, list[tuple[Path, object]]],
+    w0: int,
+    h0: int,
+    out_size: int,
+) -> tuple[dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]], dict[str, dict], float]:
+    walk_names = [c for c in all_clips if "walk" in c]
+    sit_names = [c for c in all_clips if "walk" not in c]
+    usable = float(out_size - 24)
+
+    pending: list[tuple[str, list[str], tuple[int, int, int, int], float]] = []
+    for gname, names in (("sit", sit_names), ("walk", walk_names)):
+        if not names:
+            continue
+        crop_box = _compute_group_crop(all_clips, names, w0, h0)
+        crop_w = crop_box[2] - crop_box[0]
+        crop_h = crop_box[3] - crop_box[1]
+        raw_scale = min(usable / float(crop_w), usable / float(crop_h))
+        pending.append((gname, names, crop_box, raw_scale))
+
+    if not pending:
+        raise RuntimeError("No non-empty clip groups to layout")
+
+    unified_scale = min(item[3] for item in pending)
+    layouts: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = {}
+    group_meta: dict[str, dict] = {}
+    for gname, names, crop_box, raw_scale in pending:
+        crop_w = crop_box[2] - crop_box[0]
+        crop_h = crop_box[3] - crop_box[1]
+        dst_w = max(2, int(round(crop_w * unified_scale)))
+        dst_h = max(2, int(round(crop_h * unified_scale)))
+        paste_x = (out_size - dst_w) // 2
+        paste_y = (out_size - 12) - dst_h
+        paste_rect = (paste_x, paste_y, dst_w, dst_h)
+        for cname in names:
+            layouts[cname] = (crop_box, paste_rect)
+        group_meta[gname] = {
+            "crop": list(crop_box),
+            "paste": list(paste_rect),
+            "raw_scale": round(raw_scale, 6),
+            "scale": round(unified_scale, 6),
+            "clips": names,
+        }
+        print(
+            f"[matte_worker] Group '{gname}' crop={crop_box} raw_scale={raw_scale:.6f} unified_scale={unified_scale:.6f} -> paste={paste_rect}",
+            flush=True,
+        )
+    return layouts, group_meta, unified_scale
+
+
 def run_batch_matte(input_zip: Path, out_zip: Path, meta_path: Path, out_size: int = 320, batch_size: int = 2) -> None:
     _ensure_deps()
     os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
@@ -156,68 +256,17 @@ def run_batch_matte(input_zip: Path, out_zip: Path, meta_path: Path, out_size: i
             if (i + len(batch_paths)) % 24 == 0 or (i + len(batch_paths)) == len(paths):
                 print(f"[matte_worker] {cdir.name}: {i + len(batch_paths)}/{len(paths)}", flush=True)
 
-        # Circular 3-frame temporal alpha smoothing (Start == End seamless loop)
-        n = len(raw_alphas)
-        smooth_alphas: list[np.ndarray] = []
-        for idx in range(n):
-            a_prev = raw_alphas[(idx - 1) % n].astype(np.float32)
-            a_cur = raw_alphas[idx].astype(np.float32)
-            a_next = raw_alphas[(idx + 1) % n].astype(np.float32)
-            sm = np.clip(0.15 * a_prev + 0.70 * a_cur + 0.15 * a_next + 0.5, 0.0, 255.0).astype(np.uint8)
-            smooth_alphas.append(sm)
+        # Motion-aware circular 3-frame temporal alpha smoothing (Start == End seamless loop)
+        smooth_alphas = _temporal_smooth_alphas(raw_alphas)
 
         all_clips[cdir.name] = list(zip(paths, smooth_alphas))
 
     t_infer = time.time() - t_infer0
 
-    # Group bounding boxes: seated hub clips share one tight union box; walk clips share their own box
+    # Group bounding boxes: sit and walk share a unified pixel scale so cat size stays consistent
     assert orig_size is not None
     w0, h0 = orig_size
-
-    def _compute_group_layout(group_names: list[str]) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
-        gx0, gy0, gx1, gy1 = w0, h0, 0, 0
-        for cname in group_names:
-            for _, alpha in all_clips[cname]:
-                ys, xs = np.where(alpha >= 28)
-                if ys.size == 0:
-                    continue
-                gx0 = min(gx0, int(xs.min()))
-                gx1 = max(gx1, int(xs.max()))
-                gy0 = min(gy0, int(ys.min()))
-                gy1 = max(gy1, int(ys.max()))
-        if gx1 <= gx0 or gy1 <= gy0:
-            raise RuntimeError(f"Empty foreground bounding box for group {group_names}")
-        bw = gx1 - gx0 + 1
-        bh = gy1 - gy0 + 1
-        pad_x = max(16, int(bw * 0.08))
-        pad_top = max(16, int(bh * 0.08))
-        pad_bot = max(12, int(bh * 0.04))
-        cx0 = max(0, gx0 - pad_x)
-        cx1 = min(w0, gx1 + 1 + pad_x)
-        cy0 = max(0, gy0 - pad_top)
-        cy1 = min(h0, gy1 + 1 + pad_bot)
-        crop_w = cx1 - cx0
-        crop_h = cy1 - cy0
-        usable = out_size - 24
-        scale = min(usable / float(crop_w), usable / float(crop_h))
-        dst_w = max(2, int(round(crop_w * scale)))
-        dst_h = max(2, int(round(crop_h * scale)))
-        paste_x = (out_size - dst_w) // 2
-        paste_y = (out_size - 12) - dst_h
-        return (cx0, cy0, cx1, cy1), (paste_x, paste_y, dst_w, dst_h)
-
-    walk_names = [c for c in all_clips if "walk" in c]
-    sit_names = [c for c in all_clips if "walk" not in c]
-    layouts: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = {}
-    group_meta: dict[str, dict] = {}
-    for gname, names in (("sit", sit_names), ("walk", walk_names)):
-        if not names:
-            continue
-        crop_box, paste_rect = _compute_group_layout(names)
-        for cname in names:
-            layouts[cname] = (crop_box, paste_rect)
-        group_meta[gname] = {"crop": list(crop_box), "paste": list(paste_rect), "clips": names}
-        print(f"[matte_worker] Group '{gname}' crop={crop_box} -> paste={paste_rect}", flush=True)
+    layouts, group_meta, unified_scale = _compute_group_layouts(all_clips, w0, h0, out_size)
 
     sample_bg = _estimate_corner_bg(np.asarray(Image.open(next(iter(all_clips.values()))[0][0]).convert("RGB")))
     max_border_alpha = 0
@@ -248,6 +297,7 @@ def run_batch_matte(input_zip: Path, out_zip: Path, meta_path: Path, out_size: i
         "peak_vram_mb": peak_vram_mb,
         "total_frames": total_frames,
         "out_size": out_size,
+        "unified_scale": round(unified_scale, 6),
         "groups": group_meta,
         "max_border_alpha": max_border_alpha,
         "load_s": round(t_load, 2),
